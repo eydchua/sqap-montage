@@ -375,6 +375,12 @@ MASKEDCC_DEFAULTS = {
     'flatfield_max_correction': 1.5,   # gain clipped to [1/x, x]
     'flatfield_min_coverage':   0.05,  # drop distance bins holding < this of a full square contour
     'flatfield_anisotropy_warn': 0.03, # warn when edge vs diagonal profiles differ by more
+    # Overlap intensity matching (port of blendmont -intensity), after the
+    # positions are refined: 0 off; 1 one scale per tile from the overlap
+    # intensity differences; 2 also a planar gradient shared by all tiles.
+    # Replaces normalize_*_to_center when on.
+    'overlap_intensity':   0,
+    'overlap_intensity_max_correction': 1.5,  # correction clipped to [1/x, x]
 }
 
 
@@ -433,7 +439,9 @@ def _maskedcc_load_tilt(image_list, shifts_list, o, normalize_averages_to_center
 
     Tile corrections, in order: beam masks from the uncorrected tiles (with
     ``fringe_detect``, cut at each edge's detected fringe band), then the
-    square-contour flat-field (``flatfield``), then matching to the centre tile.
+    square-contour flat-field (``flatfield``), then matching to the centre
+    tile (skipped with ``overlap_intensity``, which :func:`_apply_overlap_intensity`
+    does once the positions are known).
     """
     import numpy as np
     from . import maskedcc_stitch as mcc
@@ -479,7 +487,7 @@ def _maskedcc_load_tilt(image_list, shifts_list, o, normalize_averages_to_center
         tiles = [tcorr.apply_flatfield(t, c, ff['d'], ff['g'])
                  for t, c in zip(tiles, illum)]
 
-    if normalize_averages_to_center:
+    if normalize_averages_to_center and not o['overlap_intensity']:
         tiles = _match_to_center(tiles, center_idx)
     if masks is None:
         # No corrections: as before, mask the (normalised) tiles.
@@ -492,7 +500,23 @@ def _maskedcc_load_tilt(image_list, shifts_list, o, normalize_averages_to_center
         'tile_shapes': tile_shapes, 'center_idx': center_idx,
         'voxel_size': loaded[center_idx][1], 'out_dtype': loaded[center_idx][2],
         'fringe_insets': insets, 'flatfield': ff, 'illumination_centers': illum,
+        'overlap_intensity': None,
     }
+
+
+def _apply_overlap_intensity(L, positions, o):
+    """``overlap_intensity``: fit per-tile scales (and a planar gradient) from
+    the overlaps at ``positions`` and apply them to ``L['tiles']``; the fit is
+    kept in ``L['overlap_intensity']`` for the frames."""
+    from . import tile_corrections as tcorr
+    if not o['overlap_intensity']:
+        return
+    fit = tcorr.fit_overlap_intensity(
+        L['tiles'], L['masks'], positions, L['centers'], mode=int(o['overlap_intensity']),
+        min_overlap_frac=o['min_overlap_frac'],
+        max_correction=o['overlap_intensity_max_correction'])
+    L['tiles'] = tcorr.apply_overlap_intensity_fit(L['tiles'], L['centers'], fit)
+    L['overlap_intensity'] = fit
 
 
 def _pixel_size_A(o, voxel_size, path):
@@ -510,7 +534,8 @@ def _pixel_size_A(o, voxel_size, path):
 def _tile_corrections_record(L):
     """The per-tilt report's ``tile_corrections`` block (None if none ran)."""
     from . import tile_corrections as tcorr
-    if L.get('fringe_insets') is None and L.get('flatfield') is None:
+    if (L.get('fringe_insets') is None and L.get('flatfield') is None
+            and L.get('overlap_intensity') is None):
         return None
     rec = {}
     if L.get('fringe_insets') is not None:
@@ -518,6 +543,8 @@ def _tile_corrections_record(L):
     if L.get('flatfield') is not None:
         rec['flatfield'] = tcorr.flatfield_summary(L['flatfield'])
         rec['illumination_centers_xy'] = L['illumination_centers'].round(2).tolist()
+    if L.get('overlap_intensity') is not None:
+        rec['overlap_intensity'] = L['overlap_intensity']
     return rec
 
 
@@ -565,6 +592,26 @@ def _tile_corrections_summary(ts, tilt_angle, L, o):
                   f"contours by up to {100 * g['anisotropy']:.1f}% in some direction "
                   f"(> flatfield_anisotropy_warn); see the flat-field map and the "
                   f"sector deviations in the report.")
+    oi = L.get('overlap_intensity')
+    if oi is not None:
+        sc = oi['scales']
+        part = (f"overlap intensity (mode {oi['mode']}): scales {min(sc):.3f}–{max(sc):.3f}")
+        if oi['mode'] > 1:
+            gx, gy = oi['gradient_pct_xy']
+            part += f", gradient X {gx:+.2f}% / Y {gy:+.2f}% across a tile"
+        part += (f", edge differences mean {100 * oi['diff_mean_before']:.2f}% → "
+                 f"{100 * oi['diff_mean_after']:.2f}% (max {100 * oi['diff_max_before']:.2f}% → "
+                 f"{100 * oi['diff_max_after']:.2f}%), {oi['n_edges']} edges")
+        parts.append(part)
+        if oi['clipped']:
+            print(f"  [WARNING] {ts} {tilt_angle}: overlap intensity correction reaches "
+                  f"overlap_intensity_max_correction ({oi['max_correction']}) and was clipped.")
+        if oi['unconstrained_tiles'] or oi['n_groups'] > 1:
+            print(f"  [WARNING] {ts} {tilt_angle}: overlap intensity: tiles "
+                  f"{oi['unconstrained_tiles']} share no usable edge and were left unscaled"
+                  if oi['unconstrained_tiles'] else
+                  f"  [WARNING] {ts} {tilt_angle}: overlap intensity: the tiles form "
+                  f"{oi['n_groups']} unconnected groups, each scaled to mean 1 on its own")
     return "; ".join(parts)
 
 
@@ -674,7 +721,10 @@ def _maskedcc_composite_and_write(ts, tilt_angle, L, positions, frame_image_list
                     ff = L['flatfield']
                     ftiles = [tcorr.apply_flatfield(ft, c, ff['d'], ff['g'])
                               for ft, c in zip(ftiles, L['illumination_centers'])]
-                if normalize_frames_to_center:
+                if L.get('overlap_intensity') is not None:
+                    ftiles = tcorr.apply_overlap_intensity_fit(ftiles, centers,
+                                                               L['overlap_intensity'])
+                elif normalize_frames_to_center:
                     ftiles = _match_to_center(ftiles, center_idx)
                 out.data[frame_i] = finish(mcc.composite_tiles(ftiles, weights,
                                                                canvas_shape,
@@ -738,6 +788,11 @@ def _blend_tilt_maskedcc(ts, tilt_angle, image_list, frame_image_list, shifts_li
             remeasure_near_prior=o['remeasure_near_prior'], **common)
     else:
         positions, report = mcc.refine_positions(tiles, nominal, masks, **common)
+
+    # Intensity matching needs the refined overlaps (the masked NCC does not
+    # depend on intensity, so the positions do not depend on it either).
+    _apply_overlap_intensity(L, positions, o)
+    tiles = L['tiles']
 
     imod_export = None
     if o['export_imod']:
@@ -809,9 +864,10 @@ def _export_imod_tilt(ts, tilt_angle, tiles, positions, centers, tile_shapes,
     * ``<root>.ecd`` — edge displacements reproducing the refined positions,
       and ``<root>.ecd.maskedcc``, an untouched copy (Midas edits the
       ``.ecd`` in place);
-    * ``<root>_tile_corrections.json`` — with ``flatfield``, the flat-field
-      profile and illumination centres, so ``blend_method='ecd'`` applies the
-      same correction to the frames (the piece stack already carries it).
+    * ``<root>_tile_corrections.json`` — with ``flatfield`` and/or
+      ``overlap_intensity``, the flat-field profile and illumination centres
+      and the per-tile scales and gradient, so ``blend_method='ecd'`` applies
+      the same corrections to the frames (the piece stack already carries them).
 
     An existing ``.ecd`` that differs from the previous ``.ecd.maskedcc``
     (i.e. one edited in Midas) is kept as ``<root>.ecd.edited.<timestamp>``
@@ -852,14 +908,23 @@ def _export_imod_tilt(ts, tilt_angle, tiles, positions, centers, tile_shapes,
     shutil.copy2(ecd_path, ecd_copy)
 
     corr_path = f"{root}_tile_corrections.json"
-    if L is not None and L.get('flatfield') is not None:
+    ff = L.get('flatfield') if L is not None else None
+    oi = L.get('overlap_intensity') if L is not None else None
+    if ff is not None or oi is not None:
         import json
         with open(corr_path, 'w') as f:
-            json.dump({'model': 'square',
-                       'd': np.asarray(L['flatfield']['d']).tolist(),
-                       'g': np.asarray(L['flatfield']['g']).tolist(),
-                       'illumination_centers_xy': L['illumination_centers'].tolist(),
-                       'tile_shapes_hw': [list(s) for s in tile_shapes]}, f)
+            json.dump({
+                'version': 2,
+                'flatfield': None if ff is None else {
+                    'model': 'square',
+                    'd': np.asarray(ff['d']).tolist(),
+                    'g': np.asarray(ff['g']).tolist(),
+                    'illumination_centers_xy': L['illumination_centers'].tolist()},
+                'overlap_intensity': None if oi is None else {
+                    'scales': oi['scales'], 'gradient_xy': oi['gradient_xy'],
+                    'base': oi['base'], 'max_correction': oi['max_correction'],
+                    'centers_xy': np.asarray(centers).tolist()},
+                'tile_shapes_hw': [list(s) for s in tile_shapes]}, f)
     elif os.path.exists(corr_path):
         os.remove(corr_path)
 
@@ -957,13 +1022,17 @@ def _blend_tilt_from_ecd(ts, tilt_angle, frame_image_list,
         if not have_edges:
             print(f"  [WARNING] {ts} {tilt_angle}: the average's edge functions "
                   f"(.xef/.yef) are missing; frames recompute their own.")
-        ff = None
+        ff, oi = None, None
         corr_path = f"{root}_tile_corrections.json"
         if os.path.exists(corr_path):
             from . import tile_corrections as tcorr
             with open(corr_path) as f:
-                ff = json.load(f)
-            if ff.get('model') != 'square':
+                corr = json.load(f)
+            if corr.get('version') == 2:
+                ff, oi = corr.get('flatfield'), corr.get('overlap_intensity')
+            elif corr.get('model') == 'square':      # flat-field-only export
+                ff = corr
+            else:
                 raise ValueError(f"{corr_path} is from an older export (no square "
                                  f"flat-field); rerun method maskedcc with export_imod")
         frame_outputs = []
@@ -978,7 +1047,11 @@ def _blend_tilt_from_ecd(ts, tilt_angle, frame_image_list,
             if ff is not None:
                 ftiles = [tcorr.apply_flatfield(ft, c, ff['d'], ff['g'])
                           for ft, c in zip(ftiles, ff['illumination_centers_xy'])]
-            if normalize_frames_to_center:
+            if oi is not None:
+                ftiles = [tcorr.apply_overlap_intensity(ft, c, s, oi['gradient_xy'],
+                                                        oi['base'], oi['max_correction'])
+                          for ft, c, s in zip(ftiles, oi['centers_xy'], oi['scales'])]
+            elif normalize_frames_to_center:
                 ftiles = _match_to_center(ftiles, center_idx)
             stack = np.stack([ie.extract_window(ft, x0, y0, W, H)
                               for ft, (x0, y0) in zip(ftiles, offsets)]).astype(np.float32)
@@ -1053,6 +1126,18 @@ def _assemble_tilt_from_ecd_maskedcc(ts, tilt_angle, report, ecd_path, frame_ima
     positions += refined[c] - positions[c]
     fitted, *_ = ie.positions_to_ecd(positions, offsets, pl)
     residual = ecd - fitted
+    # Overlap intensity: reuse the maskedcc fit while no tile has moved (the
+    # .ecd rounds positions to 0.001 px, which can flip a half-pixel rounding
+    # and so the sampled boxes); refit at the edited positions otherwise.
+    prev = (report.get('tile_corrections') or {}).get('overlap_intensity')
+    if (o['overlap_intensity'] and prev is not None and prev['mode'] == int(o['overlap_intensity'])
+            and np.abs(positions - refined).max() < 0.05):
+        from . import tile_corrections as tcorr
+        prev = dict(prev, max_correction=o['overlap_intensity_max_correction'])
+        L['tiles'] = tcorr.apply_overlap_intensity_fit(L['tiles'], L['centers'], prev)
+        L['overlap_intensity'] = prev
+    else:
+        _apply_overlap_intensity(L, positions, o)
 
     blended_out, frame_stack_out, origin, canvas_shape = _maskedcc_composite_and_write(
         ts, tilt_angle, L, positions, frame_image_list,
@@ -1076,7 +1161,8 @@ def _assemble_tilt_from_ecd_maskedcc(ts, tilt_angle, report, ecd_path, frame_ima
                                       'fringe_dog_nm', 'fringe_fraction', 'fringe_max_px',
                                       'pixel_size_A', 'flatfield', 'flatfield_norm_frac',
                                       'flatfield_medfilt_px', 'flatfield_max_correction',
-                                      'flatfield_min_coverage')},
+                                      'flatfield_min_coverage', 'overlap_intensity',
+                                      'overlap_intensity_max_correction')},
         'tile_corrections': _tile_corrections_record(L),
     }
     path = os.path.join(processing_averages_dir, f"{ts}_{tilt_angle}_ecd_composite.json")
@@ -1505,6 +1591,13 @@ def process_tilt_series(ts, mdoc_dir, cropped_averages_dir, cropped_frames_dir,
     if not (isinstance(dog, (list, tuple)) and len(dog) == 2 and 0 < dog[0] < dog[1]):
         raise ValueError(f"maskedcc fringe_dog_nm must be [low, high] nm with "
                          f"0 < low < high; got {dog!r}")
+    if mcc_o['overlap_intensity'] not in (0, 1, 2) or isinstance(mcc_o['overlap_intensity'], bool):
+        raise ValueError(f"maskedcc overlap_intensity must be 0, 1 or 2; "
+                         f"got {mcc_o['overlap_intensity']!r}")
+    if (mcc_o['overlap_intensity'] and blend_method in ('maskedcc', 'ecd')
+            and (normalize_averages_to_center or normalize_frames_to_center)):
+        print(f"  [NOTE] {ts}: maskedcc overlap_intensity is on, so "
+              f"normalize_*_to_center is ignored (the overlap solve replaces it).")
     if mcc_o['imod_tile_size'] not in ('crop', 'pad'):
         raise ValueError(f"unknown maskedcc imod_tile_size {mcc_o['imod_tile_size']!r}; "
                          "expected 'crop' or 'pad'")

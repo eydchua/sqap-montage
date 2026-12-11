@@ -25,6 +25,18 @@ Our tiles come from a square aperture, so:
   the profile along any of 8 directions (edge midpoints and diagonals) from
   ``g`` — rounder corners than a square's show up on the diagonals.
 
+Also, after the tiles are positioned:
+
+* **Overlap intensity** — a port of IMOD blendmont's ``-intensity 1|2``
+  (``FixIntensityFromEdges``; ``flib/blend/solvescaling.f90``). Each overlap
+  is sampled in boxes; the per-edge mean relative difference ``2(B − A)/(A + B)``
+  (or the log of the mean ratio ``B/A`` when some edge differs by more than
+  20 %) is solved by least squares for one scale per tile. With mode 2, a
+  planar gradient shared by every tile is first taken from the summed X-edge
+  and Y-edge differences over the summed piece offsets, then re-estimated
+  once with the scales applied. Pixels become
+  ``(I − base) · s / (1 + gx·(x − cx) + gy·(y − cy)) + base``.
+
 Only numpy is used.
 """
 
@@ -413,3 +425,226 @@ def flatfield_summary(ff, n_sub=64):
     out['d_sub'] = d[::step].round(1).tolist()
     out['g_sub'] = g[::step].round(4).tolist()
     return out
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Overlap intensity (port of blendmont -intensity 1|2)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _overlap_edges(tiles, masks, positions, centers, min_overlap_frac=0.01,
+                   box_px=None, n_target=2000, min_per_edge=10):
+    """Box-sampled overlap zones of every overlapping pair at ``positions``.
+
+    Each edge is labelled X (``axis`` 0) or Y (1) by its larger offset and
+    ordered so tile ``A`` is the lower (left / top) one, as in blendmont;
+    diagonal neighbours are skipped.
+    A box counts only if it lies wholly inside both tiles' masks. Box means
+    are ``va`` (tile A) and ``vb`` (tile B); ``xa, ya`` / ``xb, yb`` are the
+    box centres in each tile's coordinates relative to its centre.
+
+    Box size (``box_px`` None): about ``n_target`` boxes over all edges, at
+    least ``min_per_edge`` per edge (blendmont's defaults).
+    """
+    from .maskedcc_stitch import find_overlaps, _overlap_slices
+    pos = np.round(np.asarray(positions, float)).astype(int)
+    centers = np.asarray(centers, float)
+    raw = []
+    for i, j in find_overlaps(pos, masks, min_overlap_frac):
+        d = pos[j] - pos[i]
+        axis = 0 if abs(d[0]) >= abs(d[1]) else 1
+        a, b = (i, j) if d[axis] > 0 else (j, i)
+        dx, dy = pos[b] - pos[a]
+        (ha, wa), (hb, wb) = masks[a].shape, masks[b].shape
+        ra, rb = _overlap_slices(int(dy), ha, hb)
+        ca, cb = _overlap_slices(int(dx), wa, wb)
+        # Side neighbours only, as blendmont's X / Y edges: the overlap must run
+        # along at least half the shorter tile side (a diagonal neighbour's
+        # corner overlap does not).
+        along = (ra.stop - ra.start) if axis == 0 else (ca.stop - ca.start)
+        if along < 0.5 * min(ha, wa, hb, wb):
+            continue
+        common = masks[a][ra, ca] & masks[b][rb, cb]
+        raw.append((a, b, axis, int(dx), int(dy), ra, ca, rb, cb, common))
+    if not raw:
+        return []
+    if box_px is None:
+        total = sum(int(r[-1].sum()) for r in raw)
+        box_px = max(int(np.sqrt(total / n_target)), 1)
+    edges = []
+    for a, b, axis, dx, dy, ra, ca, rb, cb, common in raw:
+        bx = max(1, min(int(box_px), int(np.sqrt(max(common.sum(), 1) / min_per_edge))))
+        ny, nx = common.shape[0] // bx, common.shape[1] // bx
+        e = {'A': a, 'B': b, 'axis': axis, 'box_px': bx, 'n_boxes': 0}
+        if ny and nx:
+            def blocks(x):
+                return x[:ny * bx, :nx * bx].reshape(ny, bx, nx, bx)
+            full = blocks(common).all(axis=(1, 3))
+            if full.any():
+                va = blocks(np.asarray(tiles[a][ra, ca], np.float64)).mean(axis=(1, 3))[full]
+                vb = blocks(np.asarray(tiles[b][rb, cb], np.float64)).mean(axis=(1, 3))[full]
+                iy, ix = np.nonzero(full)
+                ya = ra.start + (iy + 0.5) * bx      # box centres, tile-A pixel-edge coords
+                xa = ca.start + (ix + 0.5) * bx
+                e.update(n_boxes=int(full.sum()), va=va, vb=vb,
+                         xa=xa - centers[a][0], ya=ya - centers[a][1],
+                         xb=xa - dx - centers[b][0], yb=ya - dy - centers[b][1])
+        edges.append(e)
+    return edges
+
+
+def _overlap_diffs(edges, scales, g, zero_base, do_piece, do_grad):
+    """blendmont ``getAverageDiffs``: per-edge mean relative difference and
+    mean ratio (B vs A) after optional piece scaling and gradient correction,
+    and the gradient implied by them (sum of X-edge differences over the sum
+    of X-edge offsets; Y likewise)."""
+    diff = np.zeros(len(edges))
+    ratio = np.ones(len(edges))
+    e_sum, o_sum, n_sum = np.zeros(2), np.zeros(2), np.zeros(2)
+    for k, e in enumerate(edges):
+        A = e['va'] - zero_base
+        B = e['vb'] - zero_base
+        if do_piece:
+            A = A * scales[e['A']]
+            B = B * scales[e['B']]
+        if do_grad:
+            A = A / (1.0 + g[0] * e['xa'] + g[1] * e['ya'])
+            B = B / (1.0 + g[0] * e['xb'] + g[1] * e['yb'])
+        diff[k] = np.mean(2.0 * (B - A) / (A + B))
+        ratio[k] = np.mean(B / A)
+        ax = e['axis']
+        e_sum[ax] += diff[k]
+        o_sum[ax] += np.mean(e['xb'] - e['xa']) if ax == 0 else np.mean(e['yb'] - e['ya'])
+        n_sum[ax] += 1
+    grad = np.where((n_sum > 0) & (o_sum != 0), e_sum / np.where(o_sum != 0, o_sum, 1), 0.0)
+    return diff, ratio, grad
+
+
+def _solve_scalings(edges, n_tiles, diff, ratio, crit_for_logs=0.2):
+    """blendmont ``findBestScalings``: least-squares piece scalings from edge
+    differences, solutions summing to zero (per connected group; tiles with no
+    edge get 1). Logs of the ratios are used when every ratio > 0.001 and some
+    edge differs by more than ``crit_for_logs``."""
+    use_logs = bool(ratio.min() > 0.001 and np.abs(diff).max() > crit_for_logs)
+    rhs = np.log(np.maximum(ratio, 1e-6)) if use_logs else diff
+    M = np.zeros((len(edges), n_tiles))
+    for k, e in enumerate(edges):
+        M[k, e['B']] += 1.0
+        M[k, e['A']] -= 1.0
+    # sol_B - sol_A = -rhs; the minimum-norm solution sums to zero over each
+    # connected group and leaves unconnected tiles at zero.
+    sol = np.linalg.lstsq(M, -rhs, rcond=None)[0]
+    scales = np.exp(sol) if use_logs else 1.0 / (1.0 - sol)
+    return scales, use_logs
+
+
+def _components(edges, n_tiles):
+    parent = list(range(n_tiles))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    for e in edges:
+        parent[find(e['A'])] = find(e['B'])
+    linked = {e['A'] for e in edges} | {e['B'] for e in edges}
+    return len({find(t) for t in linked}), sorted(set(range(n_tiles)) - linked)
+
+
+def fit_overlap_intensity(tiles, masks, positions, centers, mode=2,
+                          min_overlap_frac=0.01, max_correction=1.5, box_px=None,
+                          base=0.0):
+    """Per-tile intensity scales (and, ``mode`` 2, a shared planar gradient)
+    from the tiles' overlaps at ``positions`` — blendmont's ``-intensity``.
+
+    ``centers`` are the tiles' centres (x, y) in pixel-edge coordinates (pixel
+    ``i`` spans ``[i, i + 1)``); the gradient is measured about them.
+    ``base`` is blendmont's ``-base``: lowered, if needed, to 2 % of the
+    sampled range below the lowest sampled intensity.
+
+    Returns a JSON-friendly dict; apply it with :func:`apply_overlap_intensity_fit`.
+    """
+    if mode not in (1, 2):
+        raise ValueError(f"overlap intensity mode must be 1 or 2; got {mode!r}")
+    n = len(tiles)
+    all_edges = _overlap_edges(tiles, masks, positions, centers,
+                               min_overlap_frac=min_overlap_frac, box_px=box_px)
+    edges = [e for e in all_edges if e['n_boxes'] > 0]
+    sizes = np.array([t.shape for t in tiles], float)
+    out = {'mode': int(mode), 'scales': [1.0] * n, 'gradient_xy': [0.0, 0.0],
+           'gradient_pct_xy': [0.0, 0.0], 'base': float(base), 'use_logs': False,
+           'n_edges': len(edges), 'n_edges_unsampled': len(all_edges) - len(edges),
+           'edges': [], 'diff_mean_before': 0.0, 'diff_max_before': 0.0,
+           'diff_mean_after': 0.0, 'diff_max_after': 0.0,
+           'n_groups': 0, 'unconstrained_tiles': list(range(n)),
+           'max_correction': float(max_correction), 'clipped': False}
+    if not edges:
+        return out
+
+    vals = np.concatenate([np.concatenate([e['va'], e['vb']]) for e in edges])
+    zb = float(min(base, vals.min() - 0.02 * (vals.max() - vals.min())))
+
+    g = np.zeros(2)
+    if mode > 1:
+        _, _, g = _overlap_diffs(edges, None, g, zb, False, False)
+        diff, ratio, _ = _overlap_diffs(edges, None, g, zb, False, True)
+    else:
+        diff, ratio, _ = _overlap_diffs(edges, None, g, zb, False, False)
+    scales, use_logs = _solve_scalings(edges, n, diff, ratio)
+    if mode > 1:
+        _, _, g_inc = _overlap_diffs(edges, scales, g, zb, True, True)
+        g = g + g_inc
+        diff, ratio, _ = _overlap_diffs(edges, None, g, zb, False, True)
+        scales, use_logs = _solve_scalings(edges, n, diff, ratio)
+
+    before, _, _ = _overlap_diffs(edges, None, np.zeros(2), zb, False, False)
+    after, _, _ = _overlap_diffs(edges, scales, g, zb, True, mode > 1)
+
+    # Clip check: the correction factor s / (1 + g·r) at each tile's corners.
+    clipped = False
+    for k in range(n):
+        h, w = sizes[k]
+        cx, cy = np.asarray(centers[k], float)
+        for x, y in ((0, 0), (w, 0), (0, h), (w, h)):
+            f = scales[k] / max(1.0 + g[0] * (x - cx) + g[1] * (y - cy), 1e-3)
+            if not (1.0 / max_correction <= f <= max_correction):
+                clipped = True
+    n_groups, lonely = _components(edges, n)
+    out.update(
+        scales=[float(v) for v in scales],
+        gradient_xy=[float(v) for v in g],
+        gradient_pct_xy=[float(g[0] * np.median(sizes[:, 1]) * 100),
+                         float(g[1] * np.median(sizes[:, 0]) * 100)],
+        base=zb, use_logs=use_logs,
+        edges=[{'A': e['A'], 'B': e['B'], 'axis': 'xy'[e['axis']],
+                'box_px': e['box_px'], 'n_boxes': e['n_boxes'],
+                'diff_before': float(db), 'diff_after': float(da)}
+               for e, db, da in zip(edges, before, after)],
+        diff_mean_before=float(np.mean(np.abs(before))),
+        diff_max_before=float(np.max(np.abs(before))),
+        diff_mean_after=float(np.mean(np.abs(after))),
+        diff_max_after=float(np.max(np.abs(after))),
+        n_groups=int(n_groups), unconstrained_tiles=lonely, clipped=bool(clipped))
+    return out
+
+
+def apply_overlap_intensity(img, center, scale, gradient_xy, base=0.0,
+                            max_correction=1.5):
+    """``(img − base) · f + base`` with ``f = scale / (1 + gx·(x − cx) + gy·(y − cy))``
+    (blendmont's ``scaleOneCachedPiece``), ``f`` clipped to ``[1/x, x]``."""
+    img = np.asarray(img, dtype=np.float32)
+    h, w = img.shape[-2:]
+    cx, cy = float(center[0]), float(center[1])
+    gx, gy = (float(v) for v in gradient_xy)
+    yy = np.arange(h, dtype=np.float64)[:, None] + 0.5 - cy
+    xx = np.arange(w, dtype=np.float64)[None, :] + 0.5 - cx
+    den = np.maximum(1.0 + gx * xx + gy * yy, 1e-3)
+    f = np.clip(float(scale) / den, 1.0 / max_correction, max_correction).astype(np.float32)
+    return (img - np.float32(base)) * f + np.float32(base)
+
+
+def apply_overlap_intensity_fit(tiles, centers, fit):
+    """Apply :func:`fit_overlap_intensity`'s result to every tile."""
+    return [apply_overlap_intensity(t, c, s, fit['gradient_xy'], fit['base'],
+                                    fit['max_correction'])
+            for t, c, s in zip(tiles, centers, fit['scales'])]

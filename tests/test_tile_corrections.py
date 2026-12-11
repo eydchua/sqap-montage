@@ -274,3 +274,169 @@ def test_mdoc_pixel_size():
     assert _mdoc_pixel_size({'header': {'PixelSpacing': 2.65}, 'z_sections': {}}) == 2.65
     assert _mdoc_pixel_size({'header': {}, 'z_sections': {0: {'PixelSpacing': 1.5}}}) == 1.5
     assert _mdoc_pixel_size({'header': {}, 'z_sections': {0: {}}}) is None
+
+
+# ── overlap intensity (blendmont -intensity port) ────────────────────────────
+
+# Per-tile scales with no planar trend across the 3×3 grid (a trend is
+# indistinguishable from a gradient; mode 2 assigns it to the gradient).
+OI_SCALES = np.array([1.0, 0.92, 1.08, 1.06, 1.0, 0.94, 0.94, 1.08, 0.98])
+
+
+def _oi_montage(scales=OI_SCALES, g=(0.05, -0.03), nx=3, ny=3, T=240, step=200):
+    """Tiles cut from a textured specimen, divided by ``scales`` and multiplied
+    by a planar gradient ``g`` (fraction per tile width), with a dark border."""
+    rng = np.random.default_rng(0)
+    H, W = step * (ny - 1) + T, step * (nx - 1) + T
+    k = np.hypot(*np.meshgrid(np.fft.fftfreq(W), np.fft.fftfreq(H)))
+    noise = np.real(np.fft.ifft2(np.fft.fft2(rng.normal(size=(H, W))) * np.exp(-(k / 0.03) ** 2)))
+    spec = np.clip(100 * (1 + 0.3 * noise / noise.std()), 20, None)
+    yy = np.arange(T)[:, None] + 0.5 - T / 2
+    xx = np.arange(T)[None, :] + 0.5 - T / 2
+    ramp = 1 + g[0] / T * xx + g[1] / T * yy
+    tiles, masks, pos = [], [], []
+    for r in range(ny):
+        for c in range(nx):
+            x0, y0 = c * step, r * step
+            t = spec[y0:y0 + T, x0:x0 + T] * ramp / scales[r * nx + c]
+            m = np.zeros((T, T), bool)
+            m[8:-8, 8:-8] = True
+            t[~m] = 1.0
+            tiles.append(t.astype(np.float32))
+            masks.append(m)
+            pos.append((x0, y0))
+    return tiles, masks, np.array(pos, float), [(T / 2, T / 2)] * len(tiles)
+
+
+def _norm(s):
+    s = np.asarray(s, float)
+    return s / np.exp(np.log(s).mean())
+
+
+def test_overlap_intensity_mode2_recovers_scales_and_gradient():
+    tiles, masks, pos, cen = _oi_montage()
+    fit = tc.fit_overlap_intensity(tiles, masks, pos, cen, mode=2)
+    assert fit['n_edges'] == 12                         # side neighbours only
+    # The fitted scale multiplies the tile back: s ∝ the scale it was divided by.
+    np.testing.assert_allclose(_norm(fit['scales']), _norm(OI_SCALES), rtol=0.005)
+    np.testing.assert_allclose(fit['gradient_pct_xy'], [5.0, -3.0], rtol=0.1)
+    assert fit['diff_mean_before'] > 0.03 and fit['diff_mean_after'] < 0.005
+    fixed = tc.apply_overlap_intensity_fit(tiles, cen, fit)
+    after = tc.fit_overlap_intensity(fixed, masks, pos, cen, mode=2)
+    assert after['diff_max_before'] < 0.01
+
+
+def test_overlap_intensity_mode1_folds_the_gradient_into_the_scales():
+    tiles, masks, pos, cen = _oi_montage()
+    fit = tc.fit_overlap_intensity(tiles, masks, pos, cen, mode=1)
+    assert fit['gradient_xy'] == [0.0, 0.0]
+    assert fit['diff_mean_after'] < 0.005                # seams still match on average…
+    assert np.abs(_norm(fit['scales']) / _norm(OI_SCALES) - 1).max() > 0.02  # …via a trend
+
+
+def test_overlap_intensity_pure_gradient_gives_unit_scales():
+    tiles, masks, pos, cen = _oi_montage(scales=np.ones(9))
+    fit = tc.fit_overlap_intensity(tiles, masks, pos, cen, mode=2)
+    np.testing.assert_allclose(fit['scales'], 1.0, atol=0.005)
+    np.testing.assert_allclose(fit['gradient_pct_xy'], [5.0, -3.0], rtol=0.1)
+
+
+def test_overlap_intensity_one_row_has_no_y_gradient():
+    tiles, masks, pos, cen = _oi_montage(scales=np.array([1.0, 0.9, 1.0]), nx=3, ny=1)
+    fit = tc.fit_overlap_intensity(tiles, masks, pos, cen, mode=2)
+    assert fit['n_edges'] == 2 and all(e['axis'] == 'x' for e in fit['edges'])
+    assert fit['gradient_xy'][1] == 0.0
+    assert fit['diff_mean_after'] < 0.005
+
+
+def test_overlap_diffs_follow_blendmont_formulas():
+    # One X edge, two boxes: A = 100, 100; B = 110, 90 at x offsets −200.
+    e = {'A': 0, 'B': 1, 'axis': 0, 'va': np.array([100.0, 100.0]),
+         'vb': np.array([110.0, 90.0]), 'xa': np.array([90.0, 90.0]),
+         'ya': np.array([-10.0, 10.0]), 'xb': np.array([-110.0, -110.0]),
+         'yb': np.array([-10.0, 10.0])}
+    diff, ratio, grad = tc._overlap_diffs([e], None, np.zeros(2), 0.0, False, False)
+    want = np.mean([2 * 10 / 210, 2 * -10 / 190])
+    assert diff[0] == pytest.approx(want)
+    assert ratio[0] == pytest.approx(1.0)
+    assert grad[0] == pytest.approx(want / -200) and grad[1] == 0.0
+    # Pieces scaled, then a gradient divided out at each box's own coordinates.
+    diff, _, _ = tc._overlap_diffs([e], [1.0, 2.0], np.array([1e-3, 0.0]), 0.0, True, True)
+    A, B = 100 / 1.09, np.array([220, 180]) / 0.89
+    assert diff[0] == pytest.approx(np.mean(2 * (B - A) / (A + B)))
+    # Differences above 20 % switch the solve to logs of the mean ratios.
+    big = dict(e, vb=np.array([150.0, 150.0]))
+    d, r, _ = tc._overlap_diffs([big], None, np.zeros(2), 0.0, False, False)
+    scales, logs = tc._solve_scalings([big], 2, d, r)
+    assert logs and scales[1] / scales[0] == pytest.approx(1 / 1.5)
+    scales, logs = tc._solve_scalings([e], 2, *tc._overlap_diffs([e], None, np.zeros(2),
+                                                                 0.0, False, False)[:2])
+    assert not logs and np.log(scales).sum() == pytest.approx(0.0, abs=1e-3)
+
+
+def test_overlap_intensity_is_clipped():
+    img = np.full((10, 10), 100.0, np.float32)
+    out = tc.apply_overlap_intensity(img, (5, 5), 3.0, (0.0, 0.0), max_correction=1.5)
+    assert np.allclose(out, 150.0)
+    tiles, masks, pos, cen = _oi_montage(scales=np.array([1.0, 0.5, 1.0]), nx=3, ny=1)
+    fit = tc.fit_overlap_intensity(tiles, masks, pos, cen, mode=1, max_correction=1.5)
+    assert fit['clipped']
+
+
+def _blend_oi(tmp_path, opts):
+    """3×3 series with per-tile scales and a planar gradient; mdoc shifts exact.
+    Returns the report and the composite's rms error against the specimen."""
+    import mrcfile
+    world = _world()
+    _, nominal = _truth_and_nominal()
+    yy, xx = np.mgrid[0:TILE, 0:TILE] + 0.5 - TILE / 2
+    ramp = 1 + 0.06 * xx / TILE - 0.04 * yy / TILE
+    rng = np.random.default_rng(3)
+
+    def cut(k, z):
+        x0, y0 = BASE + int(nominal[k, 0]), BASE + int(nominal[k, 1])
+        tile = world[y0:y0 + TILE, x0:x0 + TILE] * ramp / OI_SCALES[k]
+        return (tile + rng.normal(0, 2, tile.shape)).astype(np.float32), None
+
+    avg_dir, mdoc_dir = _write_series(tmp_path, 'oi_ts', [0.0], cut, nominal)
+    rep = next(iter(_run_series(tmp_path, 'oi_ts', avg_dir, mdoc_dir, opts).values()))
+    with mrcfile.open(tmp_path / 'out' / 'oi_ts_0.0_blended.mrc') as m:
+        got = m.data.copy()
+    ox, oy = rep['canvas_origin_xy']
+    h, w = got.shape
+    expect = world[BASE + oy + TILE // 2:BASE + oy + TILE // 2 + h,
+                   BASE + ox + TILE // 2:BASE + ox + TILE // 2 + w]
+    cov = got != 0
+    # Compare up to the overall level (mean scale = 1 is blendmont's choice).
+    got_c = got[cov] * (expect[cov].mean() / got[cov].mean())
+    return rep, float(np.sqrt(np.mean((got_c - expect[cov]) ** 2)))
+
+
+def test_process_tilt_series_with_overlap_intensity(tmp_path):
+    base = {'cc_binning': 2, 'max_shift': 40, 'fringe_px': 8}
+    (tmp_path / 'off').mkdir()
+    (tmp_path / 'on').mkdir()
+    rep_off, rms_off = _blend_oi(tmp_path / 'off', base)
+    rep_on, rms_on = _blend_oi(tmp_path / 'on', dict(base, overlap_intensity=2))
+    assert rep_off['tile_corrections'] is None
+    oi = rep_on['tile_corrections']['overlap_intensity']
+    assert oi['n_edges'] == 12
+    # The report lists tiles in mdoc-name order; match them to k by their shifts.
+    _, nominal = _truth_and_nominal()
+    order = [int(np.argmin(np.abs(nominal[:, :2] - sh).sum(axis=1)))
+             for sh in np.asarray(rep_on['mdoc_shifts_xy'])[:, :2]]
+    np.testing.assert_allclose(_norm(oi['scales']), _norm(OI_SCALES[order]), rtol=0.02)
+    np.testing.assert_allclose(oi['gradient_pct_xy'], [6.0, -4.0], atol=1.0)
+    assert rms_on < 0.5 * rms_off, (rms_on, rms_off)
+
+
+def test_overlap_intensity_is_validated(tmp_path):
+    from square_aperture_montage.blend_tiles import process_tilt_series
+    with pytest.raises(ValueError, match='overlap_intensity'):
+        process_tilt_series(
+            ts='x', mdoc_dir=str(tmp_path), cropped_averages_dir='', cropped_frames_dir='',
+            processing_averages_dir=str(tmp_path), processing_frames_dir=str(tmp_path),
+            output_averages_dir='', output_frames_dir='', output_averages_mdoc_dir='',
+            output_frames_mdoc_dir='', blend_size=10, blend_frames=False, num_frames=1,
+            blend_method='maskedcc', maskedcc_opts={'overlap_intensity': 3},
+        )

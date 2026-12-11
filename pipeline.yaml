@@ -201,6 +201,13 @@ blend:
     flatfield_max_correction: 1.5  # gain clipped to [1/x, x]
     flatfield_min_coverage: 0.05   # drop distance bins holding < this of a full square contour
     flatfield_anisotropy_warn: 0.03  # warn when edge vs diagonal profiles differ by more
+    # Overlap intensity matching, a port of blendmont -intensity: once the
+    # positions are refined, compare the tiles where they overlap and solve
+    # for one scale per tile (1), or also a planar gradient shared by all
+    # tiles (2). Applied to averages, frames and the IMOD export; replaces
+    # normalize_*_to_center when on.
+    overlap_intensity:   0         # 0 off, 1 scales, 2 scales + planar gradient
+    overlap_intensity_max_correction: 1.5  # correction clipped to [1/x, x]
 
 # =============================================================================
 # Step 3: remove_gaps — fill blending-seam artefacts with local texture

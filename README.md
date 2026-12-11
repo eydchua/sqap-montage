@@ -164,14 +164,51 @@ square-aperture tiles, and implemented in
   specimen some specimen structure can leak into it (a few %), and into the
   anisotropy. Raise `flatfield_medfilt_px` for a smoother profile.
 
+**Overlap intensity matching (opt-in).** `overlap_intensity: 1` or `2` is a
+port of blendmont's `-intensity 1|2` (from IMOD's
+`flib/blend/solvescaling.f90`). It runs once the tile positions are refined,
+so it compares the tiles exactly where they overlap.
+
+1. Each side-by-side overlap is sampled in boxes lying inside both tiles' beam
+   masks (about 2000 in all, at least 10 per overlap).
+2. For each overlap, the mean relative difference between the two tiles is
+   measured. When some overlap differs by more than 20 %, the log of the mean
+   ratio is used instead.
+3. Mode 1 solves these by least squares for one scale per tile, normalised so
+   that the scales average to 1.
+4. Mode 2 first fits a planar gradient (an intensity tilt across each tile)
+   that is shared by all tiles, from the summed X- and Y-overlap
+   differences. It then solves the scales and re-estimates the gradient once.
+5. Every tile, average and frames alike, becomes
+   `I · s / (1 + gx·(x − cx) + gy·(y − cy))` (above blendmont's intensity base,
+   0 for positive data). The correction is clipped to
+   `[1/x, x]` with `overlap_intensity_max_correction` (1.5).
+
+The `.sh` log reports the scales, the gradient in % across a tile, and the
+mean and maximum overlap difference before and after. The full fit is under
+`tile_corrections.overlap_intensity` in the report.
+
+- **The ambiguity IMOD warns about.** A brightness change that runs steadily
+  across the whole montage gives the same overlap differences as a gradient
+  within each tile. Mode 2 treats it as the gradient; mode 1 treats it as a
+  trend in the scales.
+- **The `normalize_*_to_center` flags.** When this option is on, they are
+  ignored, because it replaces them.
+- **With `flatfield`.** The two combine: the flat-field removes the falloff
+  from the centre of each tile to its edges, and this removes what remains
+  between tiles and across them.
+
 Per tile and edge, each tilt's `{ts}_{tilt}_maskedcc.json` records the fringe
 cuts and whether each was detected or fell back, under `tile_corrections`. It
 also records the flat-field profile, its map and the anisotropy, and the
 `.sh` log gets a one-line summary per tilt.
 
-With `export_imod`, the piece stack carries the flat-field correction, and
-`{ts}_{tilt}_blended_tile_corrections.json` lets `method: ecd` apply the same
-flat-field to the frames. blendmont takes no masks, so with
+With `export_imod`, the piece stack carries the flat-field and
+overlap-intensity corrections, and `{ts}_{tilt}_blended_tile_corrections.json`
+lets `method: ecd` apply the same corrections to the frames.
+`ecd_assembler: maskedcc` refits the overlap intensity only if Midas edits
+moved a tile. blendmont's own `-intensity 2` (in the default
+`imod_blend_flags`) then has almost nothing left to correct. blendmont takes no masks, so with
 `ecd_assembler: blendmont` the fringe cuts affect only the maskedcc
 registration and not the blend; `ecd_assembler: maskedcc` uses them for
 both.
