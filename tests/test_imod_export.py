@@ -393,3 +393,50 @@ def test_unknown_ecd_assembler_is_rejected(tmp_path):
             output_frames_mdoc_dir='', blend_size=10, blend_frames=False, num_frames=1,
             blend_method='ecd', maskedcc_opts={'ecd_assembler': 'gimp'},
         )
+
+
+# ── tile corrections through the IMOD round trip ────────────────────────────
+
+TC = {'radial_gain': True, 'fringe_detect': True}
+
+
+def test_ecd_blendmont_frames_get_the_exported_gain(tmp_path, imod_stubs):
+    from square_aperture_montage import tile_corrections as tc
+    ts, tilts, n_frames, avg_dir, frm_dir, mdoc_dir, out = _make_series(tmp_path)
+    _run(ts, avg_dir, frm_dir, mdoc_dir, out, 'maskedcc', {**MCC, **TC}, n_frames)
+    angle = tilts[0]
+    root = out['pa'] / f"{ts}_{angle}_blended"
+    corr = json.loads(open(f"{root}_tile_corrections.json").read())
+    rep = json.loads((out['pa'] / f"{ts}_{angle}_maskedcc.json").read_text())
+    assert rep['tile_corrections']['radial_gain']['n_tiles'] == 9
+    # Fringe detection fell back to the MRC voxel size (no PixelSpacing here).
+    assert len(rep['tile_corrections']['fringe_insets']) == 9
+
+    _run(ts, avg_dir, frm_dir, mdoc_dir, out, 'ecd', TC, n_frames)
+    avg_stack = _read(f"{root}_pieces.st")
+    H, W = rep['imod_export']['piece_shape_hw']
+    for f in range(1, n_frames):
+        fstack = _read(out['pf'] / f"{ts}_{angle}_frame{f}_pieces.st")
+        # frames were built as tile + f and both are divided by the same gain:
+        # frame − average = f / g over each piece's window.
+        for k, ((x0, y0), shp) in enumerate(zip(rep['imod_export']['window_offsets_xy'],
+                                                rep['tile_shapes_hw'])):
+            inv_g = tc.apply_radial_gain(np.ones(shp, np.float32),
+                                         corr['illumination_centers_xy'][k],
+                                         corr['r'], corr['g'])
+            expect = f * ie.extract_window(inv_g, x0, y0, W, H)
+            np.testing.assert_allclose(fstack[k] - avg_stack[k], expect, atol=1e-3)
+
+
+def test_ecd_maskedcc_assembler_reproduces_corrected_maskedcc(tmp_path, imod_stubs):
+    ts, tilts, n_frames, avg_dir, frm_dir, mdoc_dir, out = _make_series(tmp_path)
+    _run(ts, avg_dir, frm_dir, mdoc_dir, out, 'maskedcc', {**MCC, **TC}, n_frames)
+    angle = tilts[0]
+    avg = _read(out['oa'] / f"{ts}_{angle}_blended.mrc")
+    frames = _read(out['of'] / f"{ts}_{angle}_blended_frames.mrc")
+    _run(ts, avg_dir, frm_dir, mdoc_dir, out, 'ecd', {**ECD_MCC, **TC}, n_frames)
+    np.testing.assert_allclose(_read(out['oa'] / f"{ts}_{angle}_blended.mrc"), avg, atol=1e-3)
+    np.testing.assert_allclose(_read(out['of'] / f"{ts}_{angle}_blended_frames.mrc"),
+                               frames, atol=1e-3)
+    rep = json.loads((out['pa'] / f"{ts}_{angle}_ecd_composite.json").read_text())
+    assert rep['tile_corrections']['radial_gain']['n_tiles'] == 9

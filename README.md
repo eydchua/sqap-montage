@@ -121,6 +121,54 @@ a single tilt's measurements are unreliable. Pair it with
 `max_threshold_px: 20`. The prior is written to
 `processing/blending_averages/{ts}_maskedcc_prior.json`.
 
+**Tile corrections (opt-in).** These are two corrections applied before
+stitching. They are adapted from the round-beam method of Peck et al. 2022
+([PMC10081539](https://pmc.ncbi.nlm.nih.gov/articles/PMC10081539/), §3.3) to
+square-aperture tiles, and implemented in
+`square_aperture_montage/tile_corrections.py`.
+
+- `fringe_detect: true` measures the Fresnel-fringe band at each aperture
+  edge instead of trimming a fixed `fringe_px`.
+  1. Each tile is band-passed with a difference of Gaussians (`fringe_dog_nm`,
+     2 and 6 nm as in the paper; the pixel size comes from the mdoc's
+     `PixelSpacing`, or set `pixel_size_A`).
+  2. The band-passed tile is averaged along each edge.
+  3. The beam mask is cut where the fringe envelope has fallen to
+     `fringe_fraction` (0.2) of its peak and stays below it.
+
+  The cut follows defocus and specimen, which a fixed trim cannot. The cut
+  pixels are left out of cross-correlation and compositing; they are not
+  changed. Where no clear fringe is found, the edge falls back to `fringe_px`.
+- `radial_gain: true` corrects the drop in intensity from the centre of each
+  tile to its edge (about 15 % in the paper), which otherwise darkens the
+  overlaps.
+  1. At each tilt, every tile's radial intensity profile, taken about its
+     illumination centre (from the crop record, else the mask centroid), is
+     normalised to 1 near the centre.
+  2. The profiles are merged with a pixel-weighted median.
+  3. The merged profile is median-filtered and divided out of the averages
+     and frames alike.
+
+  On a square tile, only the annuli out to the inscribed radius are complete;
+  the corners are fitted from the arcs that exist, and bins with less than
+  `gain_min_coverage` of an annulus are dropped. The report also gives an
+  *anisotropy*: how far profiles taken along the edges and along the
+  diagonals depart from the radial model. A warning is printed above
+  `gain_anisotropy_warn` (3 %), the sign that the falloff follows the square
+  aperture rather than the radius.
+
+Per tile and edge, each tilt's `{ts}_{tilt}_maskedcc.json` records the fringe
+cuts and whether each was detected or fell back, under `tile_corrections`. It
+also records the gain profile and the anisotropy, and the `.sh` log gets a
+one-line summary per tilt.
+
+With `export_imod`, the piece stack carries the gain correction, and
+`{ts}_{tilt}_blended_tile_corrections.json` lets `method: ecd` apply the same
+gain to the frames. blendmont takes no masks, so with
+`ecd_assembler: blendmont` the fringe cuts affect only the maskedcc
+registration and not the blend; `ecd_assembler: maskedcc` uses them for
+both.
+
 ### Reviewing maskedcc positions in Midas, then blending with blendmont (`method: ecd`)
 
 1. Run blend with `method: maskedcc` and `maskedcc.export_imod: true`. For

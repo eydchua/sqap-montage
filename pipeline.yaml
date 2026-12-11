@@ -178,6 +178,27 @@ blend:
     # maskedcc = positions solved from the .ecd, composited like method
     # maskedcc (full-size tiles; composite / feather_px / uncovered_fill apply).
     ecd_assembler:       blendmont
+    # Tile corrections before stitching (opt-in; after Peck et al. 2022,
+    # adapted to square-aperture tiles). Both are recorded per tilt in
+    # {ts}_{tilt}_maskedcc.json under tile_corrections.
+    # Fresnel fringes: band-pass each tile and, along each aperture edge, find
+    # where the fringe band ends; the beam mask is cut there (so fringes are
+    # left out of cross-correlation and compositing). Edges with no clear
+    # fringe fall back to fringe_px.
+    fringe_detect:       false
+    fringe_dog_nm:       [2.0, 6.0]  # band-pass (difference of Gaussians) sigmas, nm
+    fringe_fraction:     0.2       # cut where the fringe envelope falls to this × its peak
+    fringe_max_px:       400       # px searched inward from each aperture edge
+    pixel_size_A:        null      # Å/px for fringe_dog_nm; null = mdoc PixelSpacing, else MRC header
+    # Radial gain: per tilt, merge the tiles' radial intensity profiles (about
+    # each tile's illumination centre) into one gain profile and divide it
+    # out of every tile, averages and frames alike.
+    radial_gain:         false
+    gain_norm_frac:      0.1       # profiles = 1 inside this fraction of the inscribed radius
+    gain_medfilt_px:     null      # median-filter width, px; null = inscribed radius / 10
+    gain_max_correction: 1.5       # gain clipped to [1/x, x]
+    gain_min_coverage:   0.05      # drop radius bins holding < this of a full annulus (square corners)
+    gain_anisotropy_warn: 0.03     # warn when some direction departs from the radial model by more
 
 # =============================================================================
 # Step 3: remove_gaps — fill blending-seam artefacts with local texture

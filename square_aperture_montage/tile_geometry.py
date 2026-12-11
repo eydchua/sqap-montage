@@ -99,3 +99,31 @@ def tile_center(mrc_path, shape_hw):
         return estimated
     cx, cy = rec['frame_center_in_crop_xy']
     return (float(cx), float(cy)), 'crop_record'
+
+
+def illumination_center(mrc_path, shape_hw, mask=None):
+    """Centre ``(x, y)`` of a tile's illuminated area, and its source.
+
+    Returns ``((cx, cy), 'crop_record')`` from the sidecar's
+    ``illumination_center_in_crop_xy`` (the centre of the lit extent found at
+    crop time) when it exists and matches ``shape_hw``; else the centroid of
+    ``mask`` with source ``'mask_centroid'``; else ``size/2`` and
+    ``'estimated'``. Coordinates are in pixels from the tile's corner, with
+    pixel ``i`` spanning ``[i, i+1)``.
+    """
+    h, w = (int(v) for v in shape_hw[-2:])
+    try:
+        rec = read_crop_record(mrc_path)
+    except (OSError, ValueError):
+        rec = None
+    if (rec is not None and list(rec.get('crop_shape_hw', [])) == [h, w]
+            and rec.get('illumination_center_in_crop_xy') is not None):
+        cx, cy = rec['illumination_center_in_crop_xy']
+        return (float(cx), float(cy)), 'crop_record'
+    if mask is not None:
+        import numpy as np
+        m = np.asarray(mask, dtype=bool)
+        if m.any():
+            ys, xs = np.nonzero(m)
+            return (float(xs.mean()) + 0.5, float(ys.mean()) + 0.5), 'mask_centroid'
+    return (w / 2, h / 2), 'estimated'

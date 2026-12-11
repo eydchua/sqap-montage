@@ -244,6 +244,7 @@ def crop_average(image_path, output_averages_dir, processing_dir,
 
     with mrcfile.open(image_path, mode='r') as mrc:
         mrc_image = mrc.data.copy()
+        voxel_size = mrc.voxel_size.copy()
 
     try:
         b = detect_crop_boundaries(
@@ -258,6 +259,7 @@ def crop_average(image_path, output_averages_dir, processing_dir,
     out_path = os.path.join(output_averages_dir, image_name)
     with mrcfile.new(out_path, overwrite=True) as mrc_out:
         mrc_out.set_data(cropped)
+        mrc_out.voxel_size = voxel_size
 
     # Sidecar recording where the camera frame's centre (the reference of
     # PixelShiftFromCenter) lands in the crop, for steps that place tiles.
@@ -327,9 +329,11 @@ def crop_frames_for_image(image_path, frames_dir, output_frames_dir,
     if os.path.exists(frame_mrc):
         with mrcfile.open(frame_mrc, mode='r') as mrc:
             frames_data = mrc.data.copy()
+            voxel_size = mrc.voxel_size.copy()
         cropped = frames_data[:, y_start:y_end, x_start:x_end]
         with mrcfile.new(out_mrc, overwrite=True) as mrc_out:
             mrc_out.set_data(cropped)
+            mrc_out.voxel_size = voxel_size
         write_crop_record(out_mrc, frame_mrc, frames_data.shape,
                           x_start, x_end, y_start, y_end)
 
@@ -339,9 +343,11 @@ def crop_frames_for_image(image_path, frames_dir, output_frames_dir,
         if tif_to_mrc(tif_path, out_mrc):
             with mrcfile.open(out_mrc, mode='r') as mrc:
                 frames_data = mrc.data.copy()
+                voxel_size = mrc.voxel_size.copy()
             cropped = frames_data[:, y_start:y_end, x_start:x_end]
             with mrcfile.new(out_mrc, overwrite=True) as mrc_out:
                 mrc_out.set_data(cropped)
+                mrc_out.voxel_size = voxel_size
             write_crop_record(out_mrc, tif_path, frames_data.shape,
                               x_start, x_end, y_start, y_end)
 

@@ -355,6 +355,25 @@ MASKEDCC_DEFAULTS = {
     # flags above) or 'maskedcc' (positions solved from the .ecd, composited
     # like method maskedcc, from the full-size tiles).
     'ecd_assembler':       'blendmont',
+    # Tile corrections before stitching (opt-in), adapted from Peck et al.
+    # 2022 (PMC10081539) for square-aperture tiles; see tile_corrections.py.
+    # Per-edge Fresnel-fringe detection: band-pass each tile, find the fringe
+    # band along each aperture edge and mask it, replacing the fixed fringe_px
+    # (which stays the fallback where no clear fringe is found).
+    'fringe_detect':       False,
+    'fringe_dog_nm':       [2.0, 6.0],  # band-pass (difference of Gaussians) sigmas, nm
+    'fringe_fraction':     0.2,    # cut where the fringe envelope falls to this × its peak
+    'fringe_max_px':       400,    # px searched inward from each aperture edge
+    'pixel_size_A':        None,   # Å/px for fringe_dog_nm; None = mdoc PixelSpacing, else MRC header
+    # Radial gain: per tilt, the tiles' radial intensity profiles (about each
+    # tile's illumination centre) are normalised, merged, median-filtered and
+    # divided out, for averages and frames alike.
+    'radial_gain':         False,
+    'gain_norm_frac':      0.1,    # profiles = 1 inside this fraction of the inscribed radius
+    'gain_medfilt_px':     None,   # median-filter width, px; None = inscribed radius / 10
+    'gain_max_correction': 1.5,    # gain clipped to [1/x, x]
+    'gain_min_coverage':   0.05,   # drop radius bins holding < this of a full annulus (square corners)
+    'gain_anisotropy_warn': 0.03,  # warn when an angular sector departs from the radial model by more
 }
 
 
@@ -410,10 +429,15 @@ def _maskedcc_load_tilt(image_list, shifts_list, o, normalize_averages_to_center
     ``.crop.json`` sidecar written by the crop step, falling back to
     ``size / 2`` for tiles cropped elsewhere. The nominal position of a
     tile's pixel [0, 0] is then ``shift - centre``.
+
+    Tile corrections, in order: beam masks from the uncorrected tiles (with
+    ``fringe_detect``, cut at each edge's detected fringe band), then the
+    radial gain (``radial_gain``), then matching to the centre tile.
     """
     import numpy as np
     from . import maskedcc_stitch as mcc
-    from .tile_geometry import tile_center
+    from . import tile_corrections as tcorr
+    from .tile_geometry import tile_center, illumination_center
 
     shifts = np.array([[s[0], s[1]] for s in shifts_list], dtype=float)
     center_idx = int(np.argmin(np.abs(shifts).sum(axis=1)))
@@ -422,17 +446,100 @@ def _maskedcc_load_tilt(image_list, shifts_list, o, normalize_averages_to_center
     tile_shapes = [t.shape for t in tiles]
     found = [tile_center(p, shp) for p, shp in zip(image_list, tile_shapes)]
     centers = np.array([c for c, _ in found], dtype=float)
+
+    insets, masks = None, None
+    if o['fringe_detect']:
+        px = _pixel_size_A(o, loaded[center_idx][1], image_list[center_idx])
+        lits = [mcc.make_beam_mask(t, threshold=o['mask_threshold'], fringe_px=0)
+                for t in tiles]
+        insets = [tcorr.detect_fringe_insets(
+                      t, lit, px, dog_nm=o['fringe_dog_nm'],
+                      fraction=o['fringe_fraction'], max_px=o['fringe_max_px'],
+                      fallback_px=o['fringe_px'], threshold=o['mask_threshold'])
+                  for t, lit in zip(tiles, lits)]
+        masks = [tcorr.fringe_mask(lit, ins) for lit, ins in zip(lits, insets)]
+    elif o['radial_gain']:
+        # The gain is fitted over the beam; mask the uncorrected tiles, since
+        # the gain itself would move the median-relative threshold.
+        masks = [mcc.make_beam_mask(t, threshold=o['mask_threshold'],
+                                    fringe_px=o['fringe_px']) for t in tiles]
+
+    gain, illum = None, None
+    if o['radial_gain']:
+        found_i = [illumination_center(p, shp, m)
+                   for p, shp, m in zip(image_list, tile_shapes, masks)]
+        illum = np.array([c for c, _ in found_i], dtype=float)
+        gain = tcorr.fit_radial_gain(
+            tiles, masks, illum, norm_frac=o['gain_norm_frac'],
+            medfilt_px=o['gain_medfilt_px'], max_correction=o['gain_max_correction'],
+            min_coverage=o['gain_min_coverage'])
+        gain['illumination_center_source'] = [src for _, src in found_i]
+        tiles = [tcorr.apply_radial_gain(t, c, gain['r'], gain['g'])
+                 for t, c in zip(tiles, illum)]
+
     if normalize_averages_to_center:
         tiles = _match_to_center(tiles, center_idx)
-    masks = [mcc.make_beam_mask(t, threshold=o['mask_threshold'],
-                                fringe_px=o['fringe_px']) for t in tiles]
+    if masks is None:
+        # No corrections: as before, mask the (normalised) tiles.
+        masks = [mcc.make_beam_mask(t, threshold=o['mask_threshold'],
+                                    fringe_px=o['fringe_px']) for t in tiles]
     return {
         'tiles': tiles, 'masks': masks, 'shifts': shifts,
         'nominal': shifts - centers, 'centers': centers,
         'center_source': [src for _, src in found],
         'tile_shapes': tile_shapes, 'center_idx': center_idx,
         'voxel_size': loaded[center_idx][1], 'out_dtype': loaded[center_idx][2],
+        'fringe_insets': insets, 'gain': gain, 'illumination_centers': illum,
     }
+
+
+def _pixel_size_A(o, voxel_size, path):
+    """Å/px for the fringe band-pass: ``pixel_size_A`` (filled from the mdoc's
+    PixelSpacing by :func:`process_tilt_series`), else the MRC header."""
+    if o.get('pixel_size_A'):
+        return float(o['pixel_size_A'])
+    vx = float(voxel_size.x) if hasattr(voxel_size, 'x') else float(voxel_size)
+    if vx > 0:
+        return vx
+    raise ValueError(f"fringe_detect needs the pixel size: set maskedcc.pixel_size_A, "
+                     f"or give PixelSpacing in the mdoc ({path} has no voxel size)")
+
+
+def _tile_corrections_record(L):
+    """The per-tilt report's ``tile_corrections`` block (None if none ran)."""
+    from . import tile_corrections as tcorr
+    if L.get('fringe_insets') is None and L.get('gain') is None:
+        return None
+    rec = {}
+    if L.get('fringe_insets') is not None:
+        rec['fringe_insets'] = L['fringe_insets']
+    if L.get('gain') is not None:
+        rec['radial_gain'] = tcorr.gain_summary(L['gain'])
+        rec['illumination_centers_xy'] = L['illumination_centers'].round(2).tolist()
+    return rec
+
+
+def _tile_corrections_summary(ts, tilt_angle, L, o):
+    """One printable line summarising a tilt's tile corrections, and a
+    warning if the radial model looks inadequate."""
+    import numpy as np
+    from . import tile_corrections as tcorr
+    parts = []
+    ins = L.get('fringe_insets')
+    if ins is not None:
+        med = {e: int(np.median([t[e]['fringe_px'] for t in ins])) for e in tcorr.EDGES}
+        n_fb = sum(t[e]['status'] == 'fallback' for t in ins for e in tcorr.EDGES)
+        parts.append("fringe px (median) " + " ".join(f"{e[0].upper()}{v}" for e, v in med.items())
+                     + f", {n_fb}/{4 * len(ins)} edges fell back to fringe_px")
+    g = L.get('gain')
+    if g is not None:
+        parts.append(f"radial gain {g['g_at_r_in']:.3f} at R_in={g['r_in']:.0f} px, "
+                     f"{g['g_at_r_corner']:.3f} at corner, anisotropy {g['anisotropy']:.3f}")
+        if g['anisotropy'] > o['gain_anisotropy_warn']:
+            print(f"  [WARNING] {ts} {tilt_angle}: illumination departs from the radial "
+                  f"model by up to {100 * g['anisotropy']:.1f}% in some direction "
+                  f"(> gain_anisotropy_warn); a 2-D flat-field may suit these tiles better.")
+    return "; ".join(parts)
 
 
 def _maskedcc_measure_tilt(args):
@@ -477,6 +584,7 @@ def _maskedcc_composite_and_write(ts, tilt_angle, L, positions, frame_image_list
     import mrcfile
     import numpy as np
     from . import maskedcc_stitch as mcc
+    from . import tile_corrections as tcorr
     from .tile_geometry import tile_center
 
     masks, nominal, centers = L['masks'], L['nominal'], L['centers']
@@ -536,6 +644,9 @@ def _maskedcc_composite_and_write(ts, tilt_angle, L, positions, frame_image_list
                                 f"{ts} {tilt_angle}: frame stack {os.path.basename(p)} "
                                 f"records tile centre {fc} but its average records "
                                 f"{tuple(centers[k])}; the frames would be misplaced")
+                if L.get('gain') is not None:
+                    ftiles = [tcorr.apply_radial_gain(ft, c, L['gain']['r'], L['gain']['g'])
+                              for ft, c in zip(ftiles, L['illumination_centers'])]
                 if normalize_frames_to_center:
                     ftiles = _match_to_center(ftiles, center_idx)
                 out.data[frame_i] = finish(mcc.composite_tiles(ftiles, weights,
@@ -605,7 +716,7 @@ def _blend_tilt_maskedcc(ts, tilt_angle, image_list, frame_image_list, shifts_li
     if o['export_imod']:
         imod_export = _export_imod_tilt(
             ts, tilt_angle, tiles, positions, centers, tile_shapes, shifts_list,
-            processing_averages_dir, voxel_size, o['imod_tile_size'])
+            processing_averages_dir, voxel_size, o['imod_tile_size'], L=L)
     del tiles
 
     blended_out, frame_stack_out, origin, canvas_shape = _maskedcc_composite_and_write(
@@ -621,6 +732,7 @@ def _blend_tilt_maskedcc(ts, tilt_angle, image_list, frame_image_list, shifts_li
         tile_center_source=L['center_source'],
         series_prior=bool(prior_center),
         imod_export=imod_export,
+        tile_corrections=_tile_corrections_record(L),
         canvas_origin_xy=[int(v) for v in origin],
         canvas_shape_hw=list(canvas_shape),
         options={k: o[k] for k in MASKEDCC_DEFAULTS},
@@ -640,6 +752,9 @@ def _blend_tilt_maskedcc(ts, tilt_angle, image_list, frame_image_list, shifts_li
         + (f", series prior: {report.get('n_gated', 0)} gated" if prior_center else ""),
         f"# report: {report_path}",
     ]
+    corr_line = _tile_corrections_summary(ts, tilt_angle, L, o)
+    if corr_line:
+        commands.append(f"# tile corrections: {corr_line}")
     return (os.path.abspath(blended_out),
             os.path.abspath(frame_stack_out) if frame_stack_out else None,
             commands)
@@ -651,7 +766,8 @@ def _imod_root(ts, tilt_angle):
 
 
 def _export_imod_tilt(ts, tilt_angle, tiles, positions, centers, tile_shapes,
-                      shifts_list, processing_averages_dir, voxel_size, tile_size_mode):
+                      shifts_list, processing_averages_dir, voxel_size, tile_size_mode,
+                      L=None):
     """Write one tilt's maskedcc result as an IMOD montage for Midas.
 
     Files, in ``processing_averages_dir`` under root ``{ts}_{tilt}_blended``
@@ -662,7 +778,10 @@ def _export_imod_tilt(ts, tilt_angle, tiles, positions, centers, tile_shapes,
     * ``<root>.pl`` — snapped mdoc shifts, the blendmont path's piece list;
     * ``<root>.ecd`` — edge displacements reproducing the refined positions,
       and ``<root>.ecd.maskedcc``, an untouched copy (Midas edits the
-      ``.ecd`` in place).
+      ``.ecd`` in place);
+    * ``<root>_tile_corrections.json`` — with ``radial_gain``, the gain
+      profile and illumination centres, so ``blend_method='ecd'`` applies the
+      same correction to the frames (the piece stack already carries it).
 
     An existing ``.ecd`` that differs from the previous ``.ecd.maskedcc``
     (i.e. one edited in Midas) is kept as ``<root>.ecd.edited.<timestamp>``
@@ -701,6 +820,17 @@ def _export_imod_tilt(ts, tilt_angle, tiles, positions, centers, tile_shapes,
                   f"from the last maskedcc export (edited in Midas?); kept as {kept}")
     ie.write_ecd(ecd_path, values, n_x, n_y)
     shutil.copy2(ecd_path, ecd_copy)
+
+    corr_path = f"{root}_tile_corrections.json"
+    if L is not None and L.get('gain') is not None:
+        import json
+        with open(corr_path, 'w') as f:
+            json.dump({'r': np.asarray(L['gain']['r']).tolist(),
+                       'g': np.asarray(L['gain']['g']).tolist(),
+                       'illumination_centers_xy': L['illumination_centers'].tolist(),
+                       'tile_shapes_hw': [list(s) for s in tile_shapes]}, f)
+    elif os.path.exists(corr_path):
+        os.remove(corr_path)
 
     return {
         'stack': os.path.abspath(stack_path),
@@ -796,6 +926,12 @@ def _blend_tilt_from_ecd(ts, tilt_angle, frame_image_list,
         if not have_edges:
             print(f"  [WARNING] {ts} {tilt_angle}: the average's edge functions "
                   f"(.xef/.yef) are missing; frames recompute their own.")
+        gain = None
+        corr_path = f"{root}_tile_corrections.json"
+        if os.path.exists(corr_path):
+            from . import tile_corrections as tcorr
+            with open(corr_path) as f:
+                gain = json.load(f)
         frame_outputs = []
         for frame_i in range(num_frames):
             ftiles = [_read_mrc_2d(p, frame_i)[0] for p in frame_image_list]
@@ -805,6 +941,9 @@ def _blend_tilt_from_ecd(ts, tilt_angle, frame_image_list,
                         f"{ts} {tilt_angle}: frame stack {os.path.basename(p)} is "
                         f"{ft.shape[::-1]} (x, y) but its average is {shp[::-1]}; "
                         f"frames must be cropped like their average")
+            if gain is not None:
+                ftiles = [tcorr.apply_radial_gain(ft, c, gain['r'], gain['g'])
+                          for ft, c in zip(ftiles, gain['illumination_centers_xy'])]
             if normalize_frames_to_center:
                 ftiles = _match_to_center(ftiles, center_idx)
             stack = np.stack([ie.extract_window(ft, x0, y0, W, H)
@@ -899,7 +1038,12 @@ def _assemble_tilt_from_ecd_maskedcc(ts, tilt_angle, report, ecd_path, frame_ima
         'canvas_origin_xy': [int(v) for v in origin],
         'canvas_shape_hw': list(canvas_shape),
         'options': {k: o[k] for k in ('composite', 'feather_px', 'uncovered_fill',
-                                      'mask_threshold', 'fringe_px')},
+                                      'mask_threshold', 'fringe_px', 'fringe_detect',
+                                      'fringe_dog_nm', 'fringe_fraction', 'fringe_max_px',
+                                      'pixel_size_A', 'radial_gain', 'gain_norm_frac',
+                                      'gain_medfilt_px', 'gain_max_correction',
+                                      'gain_min_coverage')},
+        'tile_corrections': _tile_corrections_record(L),
     }
     path = os.path.join(processing_averages_dir, f"{ts}_{tilt_angle}_ecd_composite.json")
     with open(path, 'w') as f:
@@ -1141,6 +1285,21 @@ def _warn_estimated_centers(ts, tile_mdocs, num_tilts, cropped_averages_abs):
               f"as size/2.")
 
 
+def _mdoc_pixel_size(parsed_mdoc):
+    """PixelSpacing (Å) from a parsed mdoc: first z-section, else header; None if absent."""
+    secs = parsed_mdoc.get('z_sections') or {}
+    for src in ([secs[min(secs)]] if secs else []) + [parsed_mdoc.get('header', {})]:
+        v = src.get('PixelSpacing')
+        if isinstance(v, (list, tuple)):
+            v = v[0] if v else None
+        try:
+            if v is not None and float(v) > 0:
+                return float(v)
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
 def _maskedcc_series_prior(ts, tile_mdocs, num_tilts, cropped_averages_abs,
                            cropped_frames_abs, normalize_averages_to_center,
                            maskedcc_opts, o, processing_averages_dir,
@@ -1308,6 +1467,10 @@ def process_tilt_series(ts, mdoc_dir, cropped_averages_dir, cropped_frames_dir,
     if mcc_o['ecd_assembler'] not in ('blendmont', 'maskedcc'):
         raise ValueError(f"unknown maskedcc ecd_assembler {mcc_o['ecd_assembler']!r}; "
                          "expected 'blendmont' or 'maskedcc'")
+    dog = mcc_o['fringe_dog_nm']
+    if not (isinstance(dog, (list, tuple)) and len(dog) == 2 and 0 < dog[0] < dog[1]):
+        raise ValueError(f"maskedcc fringe_dog_nm must be [low, high] nm with "
+                         f"0 < low < high; got {dog!r}")
     if mcc_o['imod_tile_size'] not in ('crop', 'pad'):
         raise ValueError(f"unknown maskedcc imod_tile_size {mcc_o['imod_tile_size']!r}; "
                          "expected 'crop' or 'pad'")
@@ -1348,6 +1511,14 @@ def process_tilt_series(ts, mdoc_dir, cropped_averages_dir, cropped_frames_dir,
 
     num_tilts = len(tile_mdocs[0]['z_sections'])
     num_tiles = len(tile_mdocs)
+
+    if mcc_o['fringe_detect'] and not mcc_o['pixel_size_A']:
+        # The fringe band-pass is given in nm; take Å/px from the mdoc (the
+        # cropped MRCs may carry no voxel size).
+        px = _mdoc_pixel_size(tile_mdocs[0])
+        if px:
+            maskedcc_opts = dict(maskedcc_opts or {}, pixel_size_A=px)
+            mcc_o['pixel_size_A'] = px
     print(f"  {ts}: {num_tiles} tiles × {num_tilts} tilts  (workers={num_workers})")
 
     cropped_averages_abs = os.path.abspath(cropped_averages_dir)
