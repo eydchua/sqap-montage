@@ -1,4 +1,4 @@
-"""Per-tile corrections before stitching: Fresnel-fringe masking and radial gain.
+"""Per-tile corrections before stitching: Fresnel-fringe masking and a 2-D flat-field.
 
 Adapted from Peck et al., "Montage electron tomography of vitrified specimens"
 (J. Struct. Biol. 2022; PMC10081539, §3.3; reference code
@@ -10,18 +10,20 @@ Our tiles come from a square aperture, so:
   everything outside the ring's inner shoulder. Here each of the four
   aperture edges is handled separately: the band-passed tile is averaged along
   the edge into a profile ``p(d)`` of distance ``d`` inward from the edge, and
-  the cut is the first ``d`` past the profile's peak where it has fallen to
-  ``fraction`` of the peak (the paper's 20 % shoulder rule). The width thus
-  follows defocus and specimen, rather than a fixed ``fringe_px`` trim.
-* **Radial gain** — as in the paper: at each tilt the tiles' radial intensity
-  profiles (about each tile's illumination centre) are normalised to 1 near
-  the centre, merged, median-filtered and divided out with linear
-  interpolation. On a square tile only annuli up to the inscribed radius are
-  complete; past it only the corner arcs exist, so bins are weighted by the
-  pixels they actually hold and dropped below a minimum coverage. Whether the
-  falloff really is radial (and not, say, following the square) is reported
-  as an *anisotropy*: the largest deviation of any of 8 angular sectors'
-  profiles from the radial model.
+  the cut is the first ``d`` past the profile's strongest excursion beyond
+  which it stays below ``fraction`` of it (the paper's 20 % shoulder rule,
+  applied to the envelope since fringes oscillate). The width thus follows
+  defocus and specimen, rather than a fixed ``fringe_px`` trim.
+* **Flat-field** — the paper fits one *radial* intensity profile per tilt and
+  divides it out. Behind a square aperture the illumination falls off with
+  square contours instead, so the profile here is a function of the square
+  (Chebyshev) distance ``d = max(|x − cx|, |y − cy|)`` from each tile's
+  illumination centre: at each tilt the tiles' profiles are normalised to 1
+  near the centre, merged (pixel-weighted median), median-filtered, and the
+  resulting 2-D gain map ``g(d(x, y))`` is divided out. Whether the contours
+  really are square is reported as an *anisotropy*: the largest deviation of
+  the profile along any of 8 directions (edge midpoints and diagonals) from
+  ``g`` — rounder corners than a square's show up on the diagonals.
 
 Only numpy is used.
 """
@@ -184,20 +186,12 @@ def fringe_mask(lit_mask, insets):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Radial gain
+# 2-D flat-field with square contours
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _binned_geometry(shape, mask, center, bin_px):
-    """Binned mask, and each binned pixel's radius and angle about ``center``."""
-    b = max(int(bin_px), 1)
-    h, w = shape
-    hb, wb = h // b, w // b
-    mb = np.asarray(mask[:hb * b, :wb * b], bool).reshape(hb, b, wb, b).all(axis=(1, 3))
-    yy = (np.arange(hb) + 0.5) * b
-    xx = (np.arange(wb) + 0.5) * b
-    dx = xx[None, :] - float(center[0])
-    dy = yy[:, None] - float(center[1])
-    return mb, np.hypot(dx, dy), np.arctan2(dy, dx)
+def _square_distance(xx, yy, center):
+    """Chebyshev distance ``max(|x − cx|, |y − cy|)``."""
+    return np.maximum(np.abs(xx - float(center[0])), np.abs(yy - float(center[1])))
 
 
 def _bin_image(img, bin_px):
@@ -207,32 +201,39 @@ def _bin_image(img, bin_px):
     return np.asarray(img[:hb * b, :wb * b], np.float64).reshape(hb, b, wb, b).mean(axis=(1, 3))
 
 
-def radial_profile(img, mask, center, bin_px=4, n_bins=None, sectors=0):
-    """Sum, pixel count, per radius bin (width ``bin_px``) over ``mask``.
+def square_profile(img, mask, center, bin_px=4, n_bins=None, sectors=0):
+    """Sum and pixel count per square-distance bin (width ``bin_px``) over ``mask``.
 
     Computed on a ``bin_px``-binned copy. ``sectors > 0`` also splits each bin
-    into that many angular sectors centred on 0°, 360°/sectors, …; then the
-    returned arrays have shape ``(sectors, n_bins)``.
+    into that many angular sectors centred on 0°, 360°/sectors, … (with 8:
+    the four edge midpoints and the four diagonals); the returned arrays then
+    have shape ``(sectors, n_bins)``.
 
     Returns ``(sums, counts)``; counts are in full-resolution pixels.
     """
     b = max(int(bin_px), 1)
-    mb, rho, phi = _binned_geometry(img.shape, mask, center, b)
+    h, w = img.shape
+    hb, wb = h // b, w // b
+    mb = np.asarray(mask[:hb * b, :wb * b], bool).reshape(hb, b, wb, b).all(axis=(1, 3))
+    yy = (np.arange(hb) + 0.5)[:, None] * b
+    xx = (np.arange(wb) + 0.5)[None, :] * b
+    dist = _square_distance(xx, yy, center)
     v = _bin_image(img, b)[mb]
-    ri = (rho[mb] / b).astype(int)
+    di = (dist[mb] / b).astype(int)
     if n_bins is None:
-        n_bins = int(ri.max()) + 1 if ri.size else 1
-    keep = ri < n_bins
-    v, ri = v[keep], ri[keep]
+        n_bins = int(di.max()) + 1 if di.size else 1
+    keep = di < n_bins
+    v, di = v[keep], di[keep]
     if sectors:
-        width = 2 * np.pi / sectors
-        si = (np.round(phi[mb][keep] / width).astype(int)) % sectors
-        idx = si * n_bins + ri
+        phi = np.arctan2(yy - float(center[1]), xx - float(center[0]))
+        phi = np.broadcast_to(phi, mb.shape)[mb][keep]
+        si = np.round(phi / (2 * np.pi / sectors)).astype(int) % sectors
+        idx = si * n_bins + di
         sums = np.bincount(idx, v, minlength=sectors * n_bins).reshape(sectors, n_bins)
         counts = np.bincount(idx, minlength=sectors * n_bins).reshape(sectors, n_bins)
     else:
-        sums = np.bincount(ri, v, minlength=n_bins)
-        counts = np.bincount(ri, minlength=n_bins)
+        sums = np.bincount(di, v, minlength=n_bins)
+        counts = np.bincount(di, minlength=n_bins)
     return sums, counts * b * b
 
 
@@ -269,127 +270,146 @@ def _fill_profile(g):
     return np.interp(i, i[ok], g[ok])
 
 
-def _mask_radii(mask, center):
-    """Inscribed and corner radius of a mask's bounding box about ``center``."""
+def _mask_extent(mask, center):
+    """Square distance from ``center`` to the nearest and the farthest edge of
+    a mask's bounding box: square contours are complete up to the first."""
     rows = np.where(mask.any(axis=1))[0]
     cols = np.where(mask.any(axis=0))[0]
     if rows.size == 0:
         return 0.0, 0.0
     x0, x1, y0, y1 = cols[0], cols[-1] + 1, rows[0], rows[-1] + 1
     cx, cy = float(center[0]), float(center[1])
-    r_in = max(min(cx - x0, x1 - cx, cy - y0, y1 - cy), 0.0)
-    r_corner = max(np.hypot(x - cx, y - cy) for x in (x0, x1) for y in (y0, y1))
-    return float(r_in), float(r_corner)
+    near = max(min(cx - x0, x1 - cx, cy - y0, y1 - cy), 0.0)
+    far = max(cx - x0, x1 - cx, cy - y0, y1 - cy)
+    return float(near), float(far)
 
 
-def fit_radial_gain(tiles, masks, centers, norm_frac=0.1, medfilt_px=None,
-                    max_correction=1.5, min_coverage=0.05, bin_px=4,
-                    n_sectors=8):
-    """One radial gain profile for a set of tiles (one tilt).
+def fit_square_flatfield(tiles, masks, centers, norm_frac=0.1, medfilt_px=None,
+                         max_correction=1.5, min_coverage=0.05, bin_px=4,
+                         n_sectors=8):
+    """One square-contour flat-field profile for a set of tiles (one tilt).
 
-    Each tile's radial mean (over its mask, about its centre) is divided by
-    its mean inside ``norm_frac × R_in``, ``R_in`` being the median inscribed
-    radius of the tiles' masks. Bins that hold less than ``min_coverage`` of a
-    full annulus are dropped (on a square tile, the far corner arcs). The
-    tiles are merged by a pixel-count-weighted median per radius,
-    median-filtered (``medfilt_px``; ``None`` = ``R_in / 10``), held constant
-    past the last bin with data, and clipped to
-    ``[1/max_correction, max_correction]``.
+    Each tile's mean intensity against the square distance ``d`` (over its
+    mask, about its centre) is taken, dropping bins that hold less than
+    ``min_coverage`` of a full square contour. Each tile's scale is first its
+    mean inside ``norm_frac × d_in`` (``d_in``: the median over tiles of the
+    distance to the nearest mask edge, up to which square contours are
+    complete), then refined against the merged profile over every distance,
+    so specimen at one tile's centre does not set its scale. The scaled
+    profiles are merged by a pixel-count-weighted median per ``d``,
+    median-filtered (``medfilt_px``; ``None`` = ``d_in / 10``), held constant
+    past the last bin with data, normalised to 1 inside ``norm_frac × d_in``,
+    and clipped to ``[1/max_correction, max_correction]``.
 
-    Returns a dict: ``r`` (px, bin centres), ``g`` (the gain, ≈1 at the
-    centre), ``r_in``, ``r_corner``, ``g_at_r_in``, ``g_at_r_corner``,
-    ``anisotropy`` (max |sector profile / g − 1| over the 8 sectors at the
-    edge midpoints and diagonals, where ``g`` is measured) and
-    ``sector_angles_deg``.
+    Returns a dict: ``d`` (px, bin centres), ``g`` (the gain, ≈1 at the
+    centre), ``d_in``, ``d_max``, ``g_at_d_in``, ``g_at_d_max``,
+    ``anisotropy`` (max |sector profile / g − 1| over the 8 directions, where
+    ``g`` is measured), ``sector_angles_deg``, ``sector_max_deviation`` and
+    ``n_tiles``.
     """
     b = max(int(bin_px), 1)
-    radii = [_mask_radii(m, c) for m, c in zip(masks, centers)]
-    r_in = float(np.median([r[0] for r in radii]))
-    r_corner = float(max(r[1] for r in radii))
-    n_bins = int(np.ceil(r_corner / b)) + 1
-    r = (np.arange(n_bins) + 0.5) * b
-    annulus = 2 * np.pi * r * b
-    r_norm = max(norm_frac * r_in, 2 * b)
+    ext = [_mask_extent(m, c) for m, c in zip(masks, centers)]
+    d_in = float(np.median([e[0] for e in ext]))
+    d_max = float(max(e[1] for e in ext))
+    n_bins = int(np.ceil(d_max / b)) + 1
+    d = (np.arange(n_bins) + 0.5) * b
+    contour = 8 * d * b                      # pixels in a full square contour bin
+    d_norm = max(norm_frac * d_in, 2 * b)
+    k = (medfilt_px if medfilt_px else d_in / 10.0) / b
 
-    prof, wts, sect_sum, sect_cnt = [], [], 0.0, 0.0
+    raw, wts, sraw, swts = [], [], [], []
     for img, m, c in zip(tiles, masks, centers):
-        s, n = radial_profile(img, m, c, b, n_bins)
-        ss, sn = radial_profile(img, m, c, b, n_bins, sectors=n_sectors)
-        inner = (r <= r_norm) & (n > 0)
-        if not inner.any() or s[inner].sum() == 0:
-            continue
-        ref = s[inner].sum() / n[inner].sum()
+        s, n = square_profile(img, m, c, b, n_bins)
+        ss, sn = square_profile(img, m, c, b, n_bins, sectors=n_sectors)
         with np.errstate(invalid='ignore', divide='ignore'):
-            pk = s / n / ref
-        cov = n / annulus
-        pk[(n == 0) | (cov < min_coverage)] = np.nan
-        prof.append(pk)
+            pk, spk = s / n, ss / sn
+        pk[(n == 0) | (n / contour < min_coverage)] = np.nan
+        spk[(sn == 0) | (sn < min_coverage * contour / n_sectors)] = np.nan
+        inner = (d <= d_norm) & np.isfinite(pk)
+        if not inner.any() or not np.nansum(pk[inner]) > 0:
+            continue
+        raw.append(pk)
         wts.append(n.astype(float))
-        sect_sum = sect_sum + ss / ref
-        sect_cnt = sect_cnt + sn
-    r_data = 0.0          # largest radius where g is measured, not held
-    if not prof:
-        g = np.ones(n_bins)
-    else:
-        g = _weighted_median(np.array(prof), np.array(wts))
-        last = np.where(np.isfinite(g))[0]
-        k = (medfilt_px if medfilt_px else r_in / 10.0) / b
+        sraw.append(spk)
+        swts.append(sn.astype(float))
+
+    d_data = 0.0          # largest d where g is measured, not held
+    g = np.ones(n_bins)
+    anis, sect_dev = 0.0, []
+    if raw:
+        P, W = np.array(raw), np.array(wts)
+        # Each tile's scale: first from its centre, then refined against the
+        # merged profile over every distance it covers, so one tile's
+        # specimen at the centre does not set its whole profile.
+        inner = d <= d_norm
+        scale = np.array([np.nansum(p[inner] * w[inner]) / np.sum(w[inner & np.isfinite(p)])
+                          for p, w in zip(P, W)])
+        for _ in range(3):
+            gm = _weighted_median(P / scale[:, None], W)
+            with np.errstate(invalid='ignore', divide='ignore'):
+                ratio = P / gm[None, :]
+            for t in range(len(P)):
+                ok = np.isfinite(ratio[t])
+                if ok.any():
+                    scale[t] = _weighted_median(ratio[t][ok][None, :].T, W[t][ok][None, :].T)[0]
+        gm = _weighted_median(P / scale[:, None], W)
+        last = np.where(np.isfinite(gm))[0]
         if last.size:
-            g = _fill_profile(g)
+            g = _fill_profile(gm)
             g[:last[-1] + 1] = _median_filter_1d(g[:last[-1] + 1], k)
             g[last[-1] + 1:] = g[last[-1]]
-            r_data = float(r[last[-1]])
-        else:
-            g = np.ones(n_bins)
-    g = np.clip(g, 1.0 / max_correction, max_correction)
+            d_data = float(d[last[-1]])
+            g = g / np.mean(g[inner]) if inner.any() else g / g[0]
 
-    # Is the falloff radial? Compare each sector's (smoothed) profile with g
-    # where that sector holds enough of its share of the annulus.
-    anis, sect_dev = 0.0, []
-    if prof:
-        k = (medfilt_px if medfilt_px else r_in / 10.0) / b
-        with np.errstate(invalid='ignore', divide='ignore'):
-            sp = sect_sum / sect_cnt
+        # Are the contours square? Each direction's profile (the same tiles,
+        # same scales, merged the same way) against g, where g is measured.
+        SP, SW = np.array(sraw), np.array(swts)
+        g0 = np.mean(_fill_profile(gm)[inner]) if inner.any() else 1.0
         for si in range(n_sectors):
-            ok = ((sect_cnt[si] >= min_coverage * annulus / n_sectors)
-                  & (r > r_norm) & (r <= r_data))
+            sg = _weighted_median(SP[:, si] / scale[:, None], SW[:, si]) / g0
+            ok = np.isfinite(sg) & (d > d_norm) & (d <= d_data)
             if ok.sum() < 3:
                 sect_dev.append(None)
                 continue
-            dev = _median_filter_1d(sp[si][ok], k) / g[ok] - 1.0
-            d = float(np.max(np.abs(dev)))
-            sect_dev.append(d)
-            anis = max(anis, d)
+            dev = _median_filter_1d(sg[ok], k) / g[ok] - 1.0
+            dv = float(np.max(np.abs(dev)))
+            sect_dev.append(dv)
+            anis = max(anis, dv)
+    g = np.clip(g, 1.0 / max_correction, max_correction)
 
     return {
-        'r': r, 'g': g, 'r_in': r_in, 'r_corner': r_corner, 'r_norm': float(r_norm),
-        'g_at_r_in': float(np.interp(r_in, r, g)),
-        'g_at_r_corner': float(np.interp(r_corner, r, g)),
+        'd': d, 'g': g, 'd_in': d_in, 'd_max': d_max, 'd_norm': float(d_norm),
+        'g_at_d_in': float(np.interp(d_in, d, g)),
+        'g_at_d_max': float(np.interp(d_max, d, g)),
         'anisotropy': float(anis),
         'sector_angles_deg': [360.0 * i / n_sectors for i in range(n_sectors)],
         'sector_max_deviation': sect_dev,
-        'n_tiles': len(prof),
+        'n_tiles': len(raw),
     }
 
 
-def apply_radial_gain(img, center, r, g):
-    """``img`` divided by the gain profile ``g(r)`` about ``center``."""
-    img = np.asarray(img, dtype=np.float32)
-    h, w = img.shape
-    yy = np.arange(h, dtype=np.float32)[:, None] + 0.5 - np.float32(center[1])
-    xx = np.arange(w, dtype=np.float32)[None, :] + 0.5 - np.float32(center[0])
-    rho = np.sqrt(xx * xx + yy * yy)
-    gain = np.interp(rho.ravel(), np.asarray(r, np.float64),
+def flatfield_map(shape, center, d, g):
+    """The 2-D gain image ``g(max(|x − cx|, |y − cy|))`` for a tile of ``shape``."""
+    h, w = (int(v) for v in shape[-2:])
+    yy = np.arange(h, dtype=np.float32)[:, None] + 0.5
+    xx = np.arange(w, dtype=np.float32)[None, :] + 0.5
+    dist = _square_distance(xx, yy, center)
+    return np.interp(dist.ravel(), np.asarray(d, np.float64),
                      np.asarray(g, np.float64)).reshape(h, w).astype(np.float32)
-    return img / gain
 
 
-def gain_summary(gain, n_sub=64):
-    """JSON-friendly copy of :func:`fit_radial_gain`'s result (``r``/``g``
+def apply_flatfield(img, center, d, g):
+    """``img`` divided by the square-contour flat-field about ``center``."""
+    img = np.asarray(img, dtype=np.float32)
+    return img / flatfield_map(img.shape, center, d, g)
+
+
+def flatfield_summary(ff, n_sub=64):
+    """JSON-friendly copy of :func:`fit_square_flatfield`'s result (``d``/``g``
     subsampled to about ``n_sub`` points for the report)."""
-    r, g = np.asarray(gain['r']), np.asarray(gain['g'])
-    step = max(len(r) // n_sub, 1)
-    out = {k: v for k, v in gain.items() if k not in ('r', 'g')}
-    out['r_sub'] = r[::step].round(1).tolist()
+    d, g = np.asarray(ff['d']), np.asarray(ff['g'])
+    step = max(len(d) // n_sub, 1)
+    out = {k: v for k, v in ff.items() if k not in ('d', 'g')}
+    out['d_sub'] = d[::step].round(1).tolist()
     out['g_sub'] = g[::step].round(4).tolist()
     return out

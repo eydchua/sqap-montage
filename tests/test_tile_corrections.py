@@ -1,8 +1,8 @@
-"""Tests for the tile corrections (Fresnel-fringe masking, radial gain).
+"""Tests for the tile corrections (Fresnel-fringe masking, square flat-field).
 
 Synthetic square-aperture tiles only: a dark surround, decaying fringes along
-each aperture edge with a known envelope, and a radial illumination falloff
-about an off-centre beam.
+each aperture edge with a known envelope, and an illumination falloff with
+square (or, as a negative control, circular) contours about an off-centre beam.
 """
 
 import numpy as np
@@ -115,10 +115,10 @@ def test_fringe_mask_is_inside_the_cut():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Radial gain
+# 2-D flat-field with square contours
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _gain_tiles(square_falloff=False, falloff=0.15, n=4):
+def _ff_tiles(square_falloff=True, falloff=0.15, n=4):
     tiles, masks, centres, illums = [], [], [], []
     for k in range(n):
         # Off-centre beams, and fringes cut away by the mask.
@@ -134,34 +134,47 @@ def _gain_tiles(square_falloff=False, falloff=0.15, n=4):
     return tiles, masks, centres, illums
 
 
-def test_radial_gain_flattens_square_tiles_to_the_corners():
-    tiles, masks, centres, illums = _gain_tiles()
-    gain = tc.fit_radial_gain(tiles, masks, centres)
-    assert gain['n_tiles'] == 4
-    assert gain['r_corner'] > 1.35 * gain['r_in']            # square: corners exist
-    for img, m, c, illum in zip(tiles, masks, centres, illums):
-        corr = tc.apply_radial_gain(img, c, gain['r'], gain['g'])
-        yy, xx = np.mgrid[0:768, 0:768] + 0.5
-        rr = np.hypot(xx - c[0], yy - c[1])
-        for lo, hi in [(0, 100), (200, gain['r_in']), (gain['r_in'], 0.9 * gain['r_corner'])]:
-            sel = m & (rr >= lo) & (rr < hi)
-            assert corr[sel].mean() == pytest.approx(100, rel=0.02), (lo, hi)
-    # Truth at R_in: 1 − 0.15·(R_in / 384)².
-    assert gain['g_at_r_in'] == pytest.approx(1 - 0.15 * (gain['r_in'] / 384) ** 2, abs=0.02)
-    assert gain['anisotropy'] < 0.015
+def test_flatfield_flattens_square_falloff_along_edges_and_diagonals():
+    tiles, masks, centres, _ = _ff_tiles()
+    ff = tc.fit_square_flatfield(tiles, masks, centres)
+    assert ff['n_tiles'] == 4
+    yy, xx = np.mgrid[0:768, 0:768] + 0.5
+    for img, m, c in zip(tiles, masks, centres):
+        corr = tc.apply_flatfield(img, c, ff['d'], ff['g'])
+        dx, dy = np.abs(xx - c[0]), np.abs(yy - c[1])
+        dist = np.maximum(dx, dy)
+        diag = np.abs(dx - dy) < 0.2 * dist          # near the diagonals
+        edge = np.minimum(dx, dy) < 0.2 * dist       # near the edge midpoints
+        for lo, hi in [(0, 100), (150, 250), (250, ff['d_in'])]:
+            for sel in (diag, edge):
+                s_ = m & sel & (dist >= lo) & (dist < hi)
+                assert corr[s_].mean() == pytest.approx(100, rel=0.02), (lo, hi)
+    # Truth: 1 − 0.15·(d / 384)².
+    assert ff['g_at_d_in'] == pytest.approx(1 - 0.15 * (ff['d_in'] / 384) ** 2, abs=0.02)
+    assert ff['anisotropy'] < 0.015
 
 
-def test_square_shaped_falloff_is_flagged_anisotropic():
-    tiles, masks, centres, _ = _gain_tiles(square_falloff=True)
-    gain = tc.fit_radial_gain(tiles, masks, centres)
-    assert gain['anisotropy'] > 0.03
+def test_circular_falloff_is_flagged_anisotropic():
+    tiles, masks, centres, _ = _ff_tiles(square_falloff=False)
+    ff = tc.fit_square_flatfield(tiles, masks, centres)
+    assert ff['anisotropy'] > 0.03
 
 
-def test_radial_gain_is_clipped():
-    tiles, masks, centres, _ = _gain_tiles(falloff=0.6)
-    gain = tc.fit_radial_gain(tiles, masks, centres, max_correction=1.5)
-    assert gain['g'].min() == pytest.approx(1 / 1.5)
-    assert gain['g'].max() <= 1.5
+def test_flatfield_is_clipped():
+    tiles, masks, centres, _ = _ff_tiles(falloff=0.6)
+    ff = tc.fit_square_flatfield(tiles, masks, centres, max_correction=1.5)
+    assert ff['g'].min() == pytest.approx(1 / 1.5)
+    assert ff['g'].max() <= 1.5
+
+
+def test_flatfield_map_has_square_contours():
+    d = np.arange(0, 300, 4.0) + 2
+    g = 1 - 0.2 * (d / 300) ** 2
+    m = tc.flatfield_map((200, 240), (120.0, 100.0), d, g)
+    assert m[99, 119] == pytest.approx(g[0], abs=1e-3)
+    # Points at square distance 60: an edge midpoint and a corner of the square.
+    assert m[99, 179] == pytest.approx(m[159, 179], abs=1e-4)
+    assert m[99, 179] == pytest.approx(np.interp(60, d, g), abs=1e-3)
 
 
 def test_illumination_centre_sources(tmp_path):
@@ -183,15 +196,14 @@ def test_illumination_centre_sources(tmp_path):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _blend(tmp_path, opts):
-    """3×3 series cut from the world with a 15 % radial falloff (beyond the
-    inscribed circle, up to 30 % in the corners) and fringes along every tile
-    edge; mdoc shifts exact."""
+    """3×3 series cut from the world with a 15 % square-contour falloff (at
+    the tile edge) and fringes along every tile edge; mdoc shifts exact."""
     import mrcfile
     world = _world()
     _, nominal = _truth_and_nominal()
     yy, xx = np.mgrid[0:TILE, 0:TILE] + 0.5
     d = np.minimum.reduce([xx, TILE - xx, yy, TILE - yy])
-    rr = np.hypot(xx - TILE / 2, yy - TILE / 2)
+    rr = np.maximum(np.abs(xx - TILE / 2), np.abs(yy - TILE / 2))
     illum = 1 - 0.15 * (rr / (TILE / 2)) ** 2
     fringe = 0.4 * np.exp(-d / 3.0) * np.cos(2 * np.pi * d / 8.0)
     rng = np.random.default_rng(3)
@@ -223,14 +235,24 @@ def test_process_tilt_series_with_tile_corrections(tmp_path):
     rep_off, rms_off = _blend(tmp_path / 'off', base)
     rep_on, rms_on = _blend(tmp_path / 'on', dict(base, fringe_detect=True,
                                                   fringe_dog_nm=[0.2, 0.6],
-                                                  radial_gain=True))
+                                                  flatfield=True))
     assert rep_off['tile_corrections'] is None
     tcr = rep_on['tile_corrections']
     assert rep_on['options']['pixel_size_A'] is None or rep_on['options']['pixel_size_A'] == 2.0
     statuses = [v['status'] for t in tcr['fringe_insets'] for v in t.values()]
     assert statuses.count('detected') >= 0.9 * len(statuses)
-    assert tcr['radial_gain']['g_at_r_in'] == pytest.approx(
-        1 - 0.15 * (tcr['radial_gain']['r_in'] / (TILE / 2)) ** 2, abs=0.03)
+    ffr = tcr['flatfield']
+    # One tilt of 9 small tiles over a high-contrast specimen: the specimen
+    # leaks into the profile by a few %, hence the tolerance (with a flat
+    # specimen the fit is within 0.01; see the unit tests).
+    assert ffr['g_at_d_in'] == pytest.approx(1 - 0.15 * (ffr['d_in'] / (TILE / 2)) ** 2,
+                                             abs=0.06)
+    import mrcfile
+    with mrcfile.open(tcr['flatfield_map']) as m:       # QC map, binned 4×
+        qc = m.data.copy()
+    assert qc.shape == (TILE // 4, TILE // 4)
+    assert qc[TILE // 8, TILE // 8] == pytest.approx(1.0, abs=0.02)
+    assert qc.min() < 0.9
     assert np.abs(np.asarray(rep_on['correction_xy'])).max() <= 1.5
     assert rms_on < 0.6 * rms_off, (rms_on, rms_off)
 

@@ -139,32 +139,39 @@ square-aperture tiles, and implemented in
   The cut follows defocus and specimen, which a fixed trim cannot. The cut
   pixels are left out of cross-correlation and compositing; they are not
   changed. Where no clear fringe is found, the edge falls back to `fringe_px`.
-- `radial_gain: true` corrects the drop in intensity from the centre of each
+- `flatfield: true` corrects the drop in intensity from the centre of each
   tile to its edge (about 15 % in the paper), which otherwise darkens the
-  overlaps.
-  1. At each tilt, every tile's radial intensity profile, taken about its
-     illumination centre (from the crop record, else the mask centroid), is
-     normalised to 1 near the centre.
-  2. The profiles are merged with a pixel-weighted median.
-  3. The merged profile is median-filtered and divided out of the averages
+  overlaps. The paper models it as radial (circular contours). Behind a
+  square aperture the falloff has square contours, so here intensity is
+  modelled as a function of the square distance `d = max(|x − cx|, |y − cy|)`
+  from each tile's illumination centre (from the crop record, else the mask
+  centroid).
+  1. At each tilt, every tile's mean intensity is profiled against `d`.
+  2. Each tile's scale is set from its centre, then refined against the
+     merged profile over all `d`.
+  3. The scaled profiles are merged with a pixel-weighted median, then
+     median-filtered and normalised to 1 at the centre.
+  4. The resulting 2-D gain map `g(d(x, y))` is divided out of the averages
      and frames alike.
 
-  On a square tile, only the annuli out to the inscribed radius are complete;
-  the corners are fitted from the arcs that exist, and bins with less than
-  `gain_min_coverage` of an annulus are dropped. The report also gives an
-  *anisotropy*: how far profiles taken along the edges and along the
-  diagonals depart from the radial model. A warning is printed above
-  `gain_anisotropy_warn` (3 %), the sign that the falloff follows the square
-  aperture rather than the radius.
+  The centre tile's map is written to `{ts}_{tilt}_flatfield.mrc` (binned 4×),
+  so you can check its shape in 3dmod. The report also gives an
+  *anisotropy*: how far the profiles along the edge midpoints and along the
+  diagonals depart from square contours. Rounder corners show up on the
+  diagonals. A warning is printed above `flatfield_anisotropy_warn` (3 %).
+
+  The profile is estimated from one tilt's tiles, so on a high-contrast
+  specimen some specimen structure can leak into it (a few %), and into the
+  anisotropy. Raise `flatfield_medfilt_px` for a smoother profile.
 
 Per tile and edge, each tilt's `{ts}_{tilt}_maskedcc.json` records the fringe
 cuts and whether each was detected or fell back, under `tile_corrections`. It
-also records the gain profile and the anisotropy, and the `.sh` log gets a
-one-line summary per tilt.
+also records the flat-field profile, its map and the anisotropy, and the
+`.sh` log gets a one-line summary per tilt.
 
-With `export_imod`, the piece stack carries the gain correction, and
+With `export_imod`, the piece stack carries the flat-field correction, and
 `{ts}_{tilt}_blended_tile_corrections.json` lets `method: ecd` apply the same
-gain to the frames. blendmont takes no masks, so with
+flat-field to the frames. blendmont takes no masks, so with
 `ecd_assembler: blendmont` the fringe cuts affect only the maskedcc
 registration and not the blend; `ecd_assembler: maskedcc` uses them for
 both.

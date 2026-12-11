@@ -365,15 +365,16 @@ MASKEDCC_DEFAULTS = {
     'fringe_fraction':     0.2,    # cut where the fringe envelope falls to this × its peak
     'fringe_max_px':       400,    # px searched inward from each aperture edge
     'pixel_size_A':        None,   # Å/px for fringe_dog_nm; None = mdoc PixelSpacing, else MRC header
-    # Radial gain: per tilt, the tiles' radial intensity profiles (about each
-    # tile's illumination centre) are normalised, merged, median-filtered and
-    # divided out, for averages and frames alike.
-    'radial_gain':         False,
-    'gain_norm_frac':      0.1,    # profiles = 1 inside this fraction of the inscribed radius
-    'gain_medfilt_px':     None,   # median-filter width, px; None = inscribed radius / 10
-    'gain_max_correction': 1.5,    # gain clipped to [1/x, x]
-    'gain_min_coverage':   0.05,   # drop radius bins holding < this of a full annulus (square corners)
-    'gain_anisotropy_warn': 0.03,  # warn when an angular sector departs from the radial model by more
+    # 2-D flat-field with square contours: per tilt, the tiles' intensity
+    # profiles against the square distance max(|dx|, |dy|) from each tile's
+    # illumination centre are normalised, merged, median-filtered and divided
+    # out, for averages and frames alike.
+    'flatfield':                False,
+    'flatfield_norm_frac':      0.1,   # profiles = 1 inside this fraction of the nearest-edge distance
+    'flatfield_medfilt_px':     None,  # median-filter width, px; None = nearest-edge distance / 10
+    'flatfield_max_correction': 1.5,   # gain clipped to [1/x, x]
+    'flatfield_min_coverage':   0.05,  # drop distance bins holding < this of a full square contour
+    'flatfield_anisotropy_warn': 0.03, # warn when edge vs diagonal profiles differ by more
 }
 
 
@@ -432,7 +433,7 @@ def _maskedcc_load_tilt(image_list, shifts_list, o, normalize_averages_to_center
 
     Tile corrections, in order: beam masks from the uncorrected tiles (with
     ``fringe_detect``, cut at each edge's detected fringe band), then the
-    radial gain (``radial_gain``), then matching to the centre tile.
+    square-contour flat-field (``flatfield``), then matching to the centre tile.
     """
     import numpy as np
     from . import maskedcc_stitch as mcc
@@ -458,23 +459,24 @@ def _maskedcc_load_tilt(image_list, shifts_list, o, normalize_averages_to_center
                       fallback_px=o['fringe_px'], threshold=o['mask_threshold'])
                   for t, lit in zip(tiles, lits)]
         masks = [tcorr.fringe_mask(lit, ins) for lit, ins in zip(lits, insets)]
-    elif o['radial_gain']:
-        # The gain is fitted over the beam; mask the uncorrected tiles, since
-        # the gain itself would move the median-relative threshold.
+    elif o['flatfield']:
+        # The flat-field is fitted over the beam; mask the uncorrected tiles,
+        # since the correction itself would move the median-relative threshold.
         masks = [mcc.make_beam_mask(t, threshold=o['mask_threshold'],
                                     fringe_px=o['fringe_px']) for t in tiles]
 
-    gain, illum = None, None
-    if o['radial_gain']:
+    ff, illum = None, None
+    if o['flatfield']:
         found_i = [illumination_center(p, shp, m)
                    for p, shp, m in zip(image_list, tile_shapes, masks)]
         illum = np.array([c for c, _ in found_i], dtype=float)
-        gain = tcorr.fit_radial_gain(
-            tiles, masks, illum, norm_frac=o['gain_norm_frac'],
-            medfilt_px=o['gain_medfilt_px'], max_correction=o['gain_max_correction'],
-            min_coverage=o['gain_min_coverage'])
-        gain['illumination_center_source'] = [src for _, src in found_i]
-        tiles = [tcorr.apply_radial_gain(t, c, gain['r'], gain['g'])
+        ff = tcorr.fit_square_flatfield(
+            tiles, masks, illum, norm_frac=o['flatfield_norm_frac'],
+            medfilt_px=o['flatfield_medfilt_px'],
+            max_correction=o['flatfield_max_correction'],
+            min_coverage=o['flatfield_min_coverage'])
+        ff['illumination_center_source'] = [src for _, src in found_i]
+        tiles = [tcorr.apply_flatfield(t, c, ff['d'], ff['g'])
                  for t, c in zip(tiles, illum)]
 
     if normalize_averages_to_center:
@@ -489,7 +491,7 @@ def _maskedcc_load_tilt(image_list, shifts_list, o, normalize_averages_to_center
         'center_source': [src for _, src in found],
         'tile_shapes': tile_shapes, 'center_idx': center_idx,
         'voxel_size': loaded[center_idx][1], 'out_dtype': loaded[center_idx][2],
-        'fringe_insets': insets, 'gain': gain, 'illumination_centers': illum,
+        'fringe_insets': insets, 'flatfield': ff, 'illumination_centers': illum,
     }
 
 
@@ -508,20 +510,42 @@ def _pixel_size_A(o, voxel_size, path):
 def _tile_corrections_record(L):
     """The per-tilt report's ``tile_corrections`` block (None if none ran)."""
     from . import tile_corrections as tcorr
-    if L.get('fringe_insets') is None and L.get('gain') is None:
+    if L.get('fringe_insets') is None and L.get('flatfield') is None:
         return None
     rec = {}
     if L.get('fringe_insets') is not None:
         rec['fringe_insets'] = L['fringe_insets']
-    if L.get('gain') is not None:
-        rec['radial_gain'] = tcorr.gain_summary(L['gain'])
+    if L.get('flatfield') is not None:
+        rec['flatfield'] = tcorr.flatfield_summary(L['flatfield'])
         rec['illumination_centers_xy'] = L['illumination_centers'].round(2).tolist()
     return rec
 
 
+def _write_flatfield_map(ts, tilt_angle, L, processing_averages_dir, binning=4):
+    """QC: ``{ts}_{tilt}_flatfield.mrc``, the centre tile's 2-D flat-field
+    (the gain each pixel was divided by), binned ``binning``×. Returns its path."""
+    import mrcfile
+    import numpy as np
+    from . import maskedcc_stitch as mcc
+    from . import tile_corrections as tcorr
+    c = L['center_idx']
+    ff = L['flatfield']
+    gmap = tcorr.flatfield_map(L['tile_shapes'][c], L['illumination_centers'][c],
+                               ff['d'], ff['g'])
+    path = os.path.join(processing_averages_dir, f"{ts}_{tilt_angle}_flatfield.mrc")
+    with mrcfile.new(path, overwrite=True) as mrc:
+        mrc.set_data(mcc.bin_image(gmap, binning).astype(np.float32))
+        vs = L['voxel_size']
+        try:
+            mrc.voxel_size = tuple(float(v) * binning for v in (vs.x, vs.y, vs.z))
+        except AttributeError:
+            pass
+    return os.path.abspath(path)
+
+
 def _tile_corrections_summary(ts, tilt_angle, L, o):
     """One printable line summarising a tilt's tile corrections, and a
-    warning if the radial model looks inadequate."""
+    warning if the contours do not look square."""
     import numpy as np
     from . import tile_corrections as tcorr
     parts = []
@@ -531,14 +555,16 @@ def _tile_corrections_summary(ts, tilt_angle, L, o):
         n_fb = sum(t[e]['status'] == 'fallback' for t in ins for e in tcorr.EDGES)
         parts.append("fringe px (median) " + " ".join(f"{e[0].upper()}{v}" for e, v in med.items())
                      + f", {n_fb}/{4 * len(ins)} edges fell back to fringe_px")
-    g = L.get('gain')
+    g = L.get('flatfield')
     if g is not None:
-        parts.append(f"radial gain {g['g_at_r_in']:.3f} at R_in={g['r_in']:.0f} px, "
-                     f"{g['g_at_r_corner']:.3f} at corner, anisotropy {g['anisotropy']:.3f}")
-        if g['anisotropy'] > o['gain_anisotropy_warn']:
-            print(f"  [WARNING] {ts} {tilt_angle}: illumination departs from the radial "
-                  f"model by up to {100 * g['anisotropy']:.1f}% in some direction "
-                  f"(> gain_anisotropy_warn); a 2-D flat-field may suit these tiles better.")
+        parts.append(f"flat-field {g['g_at_d_in']:.3f} at d={g['d_in']:.0f} px (nearest edge), "
+                     f"{g['g_at_d_max']:.3f} at d={g['d_max']:.0f} px, "
+                     f"anisotropy {g['anisotropy']:.3f}")
+        if g['anisotropy'] > o['flatfield_anisotropy_warn']:
+            print(f"  [WARNING] {ts} {tilt_angle}: illumination departs from square "
+                  f"contours by up to {100 * g['anisotropy']:.1f}% in some direction "
+                  f"(> flatfield_anisotropy_warn); see the flat-field map and the "
+                  f"sector deviations in the report.")
     return "; ".join(parts)
 
 
@@ -644,8 +670,9 @@ def _maskedcc_composite_and_write(ts, tilt_angle, L, positions, frame_image_list
                                 f"{ts} {tilt_angle}: frame stack {os.path.basename(p)} "
                                 f"records tile centre {fc} but its average records "
                                 f"{tuple(centers[k])}; the frames would be misplaced")
-                if L.get('gain') is not None:
-                    ftiles = [tcorr.apply_radial_gain(ft, c, L['gain']['r'], L['gain']['g'])
+                if L.get('flatfield') is not None:
+                    ff = L['flatfield']
+                    ftiles = [tcorr.apply_flatfield(ft, c, ff['d'], ff['g'])
                               for ft, c in zip(ftiles, L['illumination_centers'])]
                 if normalize_frames_to_center:
                     ftiles = _match_to_center(ftiles, center_idx)
@@ -738,6 +765,9 @@ def _blend_tilt_maskedcc(ts, tilt_angle, image_list, frame_image_list, shifts_li
         options={k: o[k] for k in MASKEDCC_DEFAULTS},
     )
     report_path = os.path.join(processing_averages_dir, f"{ts}_{tilt_angle}_maskedcc.json")
+    if L.get('flatfield') is not None:
+        report['tile_corrections']['flatfield_map'] = _write_flatfield_map(
+            ts, tilt_angle, L, processing_averages_dir)
     with open(report_path, 'w') as f:
         json.dump(report, f, indent=1)
 
@@ -779,7 +809,7 @@ def _export_imod_tilt(ts, tilt_angle, tiles, positions, centers, tile_shapes,
     * ``<root>.ecd`` — edge displacements reproducing the refined positions,
       and ``<root>.ecd.maskedcc``, an untouched copy (Midas edits the
       ``.ecd`` in place);
-    * ``<root>_tile_corrections.json`` — with ``radial_gain``, the gain
+    * ``<root>_tile_corrections.json`` — with ``flatfield``, the flat-field
       profile and illumination centres, so ``blend_method='ecd'`` applies the
       same correction to the frames (the piece stack already carries it).
 
@@ -822,11 +852,12 @@ def _export_imod_tilt(ts, tilt_angle, tiles, positions, centers, tile_shapes,
     shutil.copy2(ecd_path, ecd_copy)
 
     corr_path = f"{root}_tile_corrections.json"
-    if L is not None and L.get('gain') is not None:
+    if L is not None and L.get('flatfield') is not None:
         import json
         with open(corr_path, 'w') as f:
-            json.dump({'r': np.asarray(L['gain']['r']).tolist(),
-                       'g': np.asarray(L['gain']['g']).tolist(),
+            json.dump({'model': 'square',
+                       'd': np.asarray(L['flatfield']['d']).tolist(),
+                       'g': np.asarray(L['flatfield']['g']).tolist(),
                        'illumination_centers_xy': L['illumination_centers'].tolist(),
                        'tile_shapes_hw': [list(s) for s in tile_shapes]}, f)
     elif os.path.exists(corr_path):
@@ -926,12 +957,15 @@ def _blend_tilt_from_ecd(ts, tilt_angle, frame_image_list,
         if not have_edges:
             print(f"  [WARNING] {ts} {tilt_angle}: the average's edge functions "
                   f"(.xef/.yef) are missing; frames recompute their own.")
-        gain = None
+        ff = None
         corr_path = f"{root}_tile_corrections.json"
         if os.path.exists(corr_path):
             from . import tile_corrections as tcorr
             with open(corr_path) as f:
-                gain = json.load(f)
+                ff = json.load(f)
+            if ff.get('model') != 'square':
+                raise ValueError(f"{corr_path} is from an older export (no square "
+                                 f"flat-field); rerun method maskedcc with export_imod")
         frame_outputs = []
         for frame_i in range(num_frames):
             ftiles = [_read_mrc_2d(p, frame_i)[0] for p in frame_image_list]
@@ -941,9 +975,9 @@ def _blend_tilt_from_ecd(ts, tilt_angle, frame_image_list,
                         f"{ts} {tilt_angle}: frame stack {os.path.basename(p)} is "
                         f"{ft.shape[::-1]} (x, y) but its average is {shp[::-1]}; "
                         f"frames must be cropped like their average")
-            if gain is not None:
-                ftiles = [tcorr.apply_radial_gain(ft, c, gain['r'], gain['g'])
-                          for ft, c in zip(ftiles, gain['illumination_centers_xy'])]
+            if ff is not None:
+                ftiles = [tcorr.apply_flatfield(ft, c, ff['d'], ff['g'])
+                          for ft, c in zip(ftiles, ff['illumination_centers_xy'])]
             if normalize_frames_to_center:
                 ftiles = _match_to_center(ftiles, center_idx)
             stack = np.stack([ie.extract_window(ft, x0, y0, W, H)
@@ -1040,9 +1074,9 @@ def _assemble_tilt_from_ecd_maskedcc(ts, tilt_angle, report, ecd_path, frame_ima
         'options': {k: o[k] for k in ('composite', 'feather_px', 'uncovered_fill',
                                       'mask_threshold', 'fringe_px', 'fringe_detect',
                                       'fringe_dog_nm', 'fringe_fraction', 'fringe_max_px',
-                                      'pixel_size_A', 'radial_gain', 'gain_norm_frac',
-                                      'gain_medfilt_px', 'gain_max_correction',
-                                      'gain_min_coverage')},
+                                      'pixel_size_A', 'flatfield', 'flatfield_norm_frac',
+                                      'flatfield_medfilt_px', 'flatfield_max_correction',
+                                      'flatfield_min_coverage')},
         'tile_corrections': _tile_corrections_record(L),
     }
     path = os.path.join(processing_averages_dir, f"{ts}_{tilt_angle}_ecd_composite.json")

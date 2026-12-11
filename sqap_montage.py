@@ -735,15 +735,17 @@ blend:
     fringe_fraction:     0.2       # cut where the fringe envelope falls to this × its peak
     fringe_max_px:       400       # px searched inward from each aperture edge
     pixel_size_A:        null      # Å/px for fringe_dog_nm; null = mdoc PixelSpacing, else MRC header
-    # Radial gain: per tilt, merge the tiles' radial intensity profiles (about
-    # each tile's illumination centre) into one gain profile and divide it
-    # out of every tile, averages and frames alike.
-    radial_gain:         false
-    gain_norm_frac:      0.1       # profiles = 1 inside this fraction of the inscribed radius
-    gain_medfilt_px:     null      # median-filter width, px; null = inscribed radius / 10
-    gain_max_correction: 1.5       # gain clipped to [1/x, x]
-    gain_min_coverage:   0.05      # drop radius bins holding < this of a full annulus (square corners)
-    gain_anisotropy_warn: 0.03     # warn when some direction departs from the radial model by more
+    # 2-D flat-field with square contours: per tilt, merge the tiles'
+    # intensity profiles against the square distance max(|dx|, |dy|) from each
+    # tile's illumination centre into one profile and divide the resulting
+    # gain map out of every tile, averages and frames alike. The centre tile's
+    # map is written to {ts}_{tilt}_flatfield.mrc for checking.
+    flatfield:           false
+    flatfield_norm_frac: 0.1       # profiles = 1 inside this fraction of the nearest-edge distance
+    flatfield_medfilt_px: null     # median-filter width, px; null = nearest-edge distance / 10
+    flatfield_max_correction: 1.5  # gain clipped to [1/x, x]
+    flatfield_min_coverage: 0.05   # drop distance bins holding < this of a full square contour
+    flatfield_anisotropy_warn: 0.03  # warn when edge vs diagonal profiles differ by more
 
 # =============================================================================
 # Step 3: fill — fill blending-seam artefacts with local texture
