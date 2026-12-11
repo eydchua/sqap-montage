@@ -273,6 +273,12 @@ def blend(config):
     # can write values that are 1–2 px off. Default True.
     snap_shifts_to_grid = bool(b.get('snap_shifts_to_grid', True))
     run_clip = bool(b.get('run_clip', True))
+    # 'blendmont' (IMOD, default), 'maskedcc' (masked cross-correlation +
+    # IRLS position refinement, composited in Python), or 'ecd' (blendmont
+    # from a maskedcc IMOD export's .ecd files, e.g. after Midas). Options
+    # for the latter two live in the blend.maskedcc sub-section.
+    blend_method  = b.get('method', 'blendmont')
+    maskedcc_opts = b.get('maskedcc') or {}
 
     out_avg      = os.path.join(output_dir, 'averages')
     out_frm      = os.path.join(output_dir, 'frames')
@@ -327,6 +333,8 @@ def blend(config):
                     log_dir=log_dir,
                     snap_shifts_to_grid=snap_shifts_to_grid,
                     run_clip=run_clip,
+                    blend_method=blend_method,
+                    maskedcc_opts=maskedcc_opts,
                 )
             except Exception as exc:
                 click.echo(f"  [ERROR] {ts}: {exc}", err=True)
@@ -627,6 +635,18 @@ blend:
   output_dir:     blended           # creates blended/averages/ and blended/frames/
   processing_dir: processing        # intermediate stacks, plins, etc. (can delete after)
 
+  # How tiles are stitched:
+  #   blendmont — IMOD newstack + blendmont + clip (default)
+  #   maskedcc  — refine tile positions by masked cross-correlation of each
+  #               overlapping pair, reconcile them by iteratively reweighted
+  #               least squares (StitchTomo's approach), composite in Python.
+  #               Positions are measured on the averages and reused for frames.
+  #   ecd       — blendmont from the IMOD montage a maskedcc run exported
+  #               (maskedcc.export_imod: true), using each tilt's .ecd edge
+  #               displacements as they are, e.g. after fixing edges in Midas.
+  method:         blendmont
+
+  run_clip:       true              # centre-crop/pad output to blend_size
   blend_size:     11664             # output image edge length after clip resize
   blend_frames:   true              # also blend per-frame stacks
   num_frames:     4                 # raw frames per exposure (used with blend_frames)
@@ -653,7 +673,56 @@ blend:
   # blendmont rejects non-uniform spacings, so each shift is snapped to the
   # nearest integer multiple of the per-axis step before being written to
   # the .plin file. Set to false to feed blendmont the raw mdoc values.
+  # (Ignored by method: maskedcc, which starts from the raw values.)
   snap_shifts_to_grid: true
+
+  # Options for method: maskedcc (ignored by blendmont). All optional.
+  # A per-tilt report of every measurement, its IRLS weight and the
+  # refined positions is written to processing/blending_averages/
+  # {ts}_{tilt}_maskedcc.json.
+  maskedcc:
+    cc_binning:          4         # bin factor for the coarse cross-correlation
+    refine_full_res:     true      # refine at bin 1 within ±2·cc_binning px
+    max_shift:           150       # px; largest correction to the mdoc shift searched
+    overlap_ratio:       0.3       # min mask overlap (fraction of max) for a CC peak
+    min_overlap_frac:    0.01      # min overlap (fraction of tile area) to pair tiles
+    irls_loss:           tukey     # tukey (rejects outliers) or huber
+    consensus_threshold: null      # px; null = derived from the data
+    mask_threshold:      0.4       # illuminated where > this × tile median
+    fringe_px:           20        # px trimmed from the beam-mask edge
+    composite:           nearest   # nearest (each pixel from closest tile) or feather
+    feather_px:          100       # cross-fade width for composite: feather
+    uncovered_fill:      zero      # pixels no tile covers (incl. padding): zero or mean
+    # ── Series-level prior (opt-in) ──────────────────────────────────────────
+    # prior: series_median measures every tilt first, takes each tile pair's
+    # typical centre-to-centre displacement over the series, then for every
+    # tilt re-measures each pair within prior_gate_px of it, drops
+    # measurements farther than that, and adds the prior as a weak constraint.
+    # Recommended together with max_threshold_px: 20. Tile centres come from
+    # the .crop.json records the crop step writes (size/2 if absent).
+    prior:               none      # none or series_median
+    prior_window:        null      # null = whole series; N = median of N nearest tilts
+    prior_min_tilts:     3         # min tilts measuring a pair for it to get a prior
+    prior_gate_px:       15        # px; search window and gate around the prior
+    prior_weight:        0.1       # weight of each prior constraint (measurements: 1)
+    remeasure_near_prior: true     # re-run the CC search centred on the prior
+    max_threshold_px:    null      # px cap on the auto IRLS tolerance (e.g. 20)
+    # ── IMOD export for Midas review (opt-in) ────────────────────────────────
+    # export_imod: true also writes each tilt as an IMOD montage in
+    # processing/blending_averages/: {ts}_{tilt}_blended_pieces.st, .pl and
+    # .ecd (edge displacements reproducing the refined positions; untouched
+    # copy in .ecd.maskedcc), plus processing/sh_files/{ts}_midas.sh with one
+    # midas command per tilt. After reviewing/fixing edges in Midas, rerun
+    # blend with method: ecd. Tiles of different sizes are cut (crop) or
+    # padded (pad) around their centres to one piece size, since IMOD reads
+    # all pieces from one stack.
+    export_imod:         false
+    imod_tile_size:      crop      # crop (to smallest tile) or pad (to largest)
+    imod_blend_flags:    "-adj -shift -xcorr -intensity 2"  # method: ecd; -readxcorr (+ -oldedge for frames) added
+    # What rebuilds the montage for method: ecd (after Midas): blendmont, or
+    # maskedcc = positions solved from the .ecd, composited like method
+    # maskedcc (full-size tiles; composite / feather_px / uncovered_fill apply).
+    ecd_assembler:       blendmont
 
 # =============================================================================
 # Step 3: fill — fill blending-seam artefacts with local texture
