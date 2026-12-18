@@ -97,6 +97,11 @@ DEFAULT_CONFIG = {
         # SerialEM mdocs are sometimes 1–2 px off (e.g. 3682 and 7365 instead
         # of 3682 and 7364); blendmont rejects non-uniform spacings.
         "snap_shifts_to_grid":   True,
+        # "blendmont" (IMOD), "maskedcc" (masked cross-correlation + IRLS,
+        # composited in Python) or "ecd" (blendmont from a maskedcc IMOD
+        # export's .ecd, e.g. after Midas). Options for maskedcc/ecd go in a
+        # "maskedcc" sub-dict; see blend_tiles.MASKEDCC_DEFAULTS for the keys.
+        "method":                "blendmont",
     },
 
     # ── Step 3: remove_gaps ──────────────────────────────────────────────────
@@ -285,6 +290,8 @@ def run_blend(cfg: dict, logger: logging.Logger, dry_run: bool) -> bool:
     sh_files_dir = c.get("sh_files_dir") or None
     snap_shifts_to_grid = bool(c.get("snap_shifts_to_grid", True))
     run_clip = bool(c.get("run_clip", True))
+    blend_method  = c.get("method", "blendmont")
+    maskedcc_opts = c.get("maskedcc") or {}
 
     if dry_run:
         logger.info("[DRY RUN] blend step:")
@@ -335,6 +342,8 @@ def run_blend(cfg: dict, logger: logging.Logger, dry_run: bool) -> bool:
             log_dir=log_dir,
             snap_shifts_to_grid=snap_shifts_to_grid,
             run_clip=run_clip,
+            blend_method=blend_method,
+            maskedcc_opts=maskedcc_opts,
         )
 
     logger.info(f"✓ blend completed in {time.time() - t0:.1f}s")

@@ -185,3 +185,59 @@ def test_output_size_invariant(cx, cy):
     # Window always lands fully inside the image.
     assert 0 <= b.x_start and b.x_end <= WIDTH
     assert 0 <= b.y_start and b.y_end <= HEIGHT
+
+
+# ---------------------------------------------------------------------------
+# Crop records: the true tile centre is written next to every cropped file
+# ---------------------------------------------------------------------------
+
+def _write_mrc(path, data):
+    import mrcfile
+    with mrcfile.new(str(path), overwrite=True) as m:
+        m.set_data(np.asarray(data, dtype=np.float32))
+
+
+@pytest.mark.parametrize('cx, cy, expect_shifted', [
+    (330, 190, False),     # off-centre aperture, window fits
+    (330, 330, True),      # aperture near the bottom: window translated
+])
+def test_crop_records_true_center(tmp_path, cx, cy, expect_shifted):
+    import json
+    from square_aperture_montage.crop_images import crop_average, crop_frames_for_image
+    from square_aperture_montage.tile_geometry import crop_record_path, tile_center
+
+    w, h, crop = 600, 400, 300
+    img = make_field(cx, cy, ap_w=200, ap_h=200, width=w, height=h)
+    src_dir, frames_dir = tmp_path / 'avg', tmp_path / 'frames'
+    src_dir.mkdir(), frames_dir.mkdir()
+    _write_mrc(src_dir / 'tile.mrc', img)
+    _write_mrc(frames_dir / 'tile.mrc', np.stack([img, img]))
+
+    x0, x1, y0, y1 = crop_average(str(src_dir / 'tile.mrc'), str(tmp_path / 'out_avg'),
+                                  str(tmp_path / 'proc'), filter_size=FS,
+                                  crop_x=crop, crop_y=crop)
+    crop_frames_for_image(str(src_dir / 'tile.mrc'), str(frames_dir),
+                          str(tmp_path / 'out_frm'), x0, x1, y0, y1)
+
+    expected = [w / 2 - x0, h / 2 - y0]
+    for out in (tmp_path / 'out_avg' / 'tile.mrc', tmp_path / 'out_frm' / 'tile.mrc'):
+        rec = json.loads(open(crop_record_path(str(out))).read())
+        assert rec['source_shape_hw'] == [h, w]
+        assert rec['crop_shape_hw'] == [crop, crop]
+        assert rec['frame_center_in_crop_xy'] == pytest.approx(expected)
+        assert tile_center(str(out), (crop, crop)) == (tuple(expected), 'crop_record')
+    avg_rec = json.loads(open(crop_record_path(str(tmp_path / 'out_avg' / 'tile.mrc'))).read())
+    assert avg_rec['shifted'] is expect_shifted
+    # The window is centred on the aperture, so the frame centre is not size/2.
+    assert expected != [crop / 2, crop / 2]
+
+
+def test_tile_center_falls_back_to_half_size(tmp_path):
+    from square_aperture_montage.tile_geometry import tile_center, write_crop_record
+    path = str(tmp_path / 'tile.mrc')
+    assert tile_center(path, (300, 400)) == ((200.0, 150.0), 'estimated')
+    # A record for a different crop size is not trusted.
+    write_crop_record(path, 'src.mrc', (400, 600), 10, 310, 20, 320)
+    with pytest.warns(UserWarning, match='using size/2'):
+        assert tile_center(path, (300, 400)) == ((200.0, 150.0), 'estimated')
+    assert tile_center(path, (300, 300)) == ((290.0, 180.0), 'crop_record')
